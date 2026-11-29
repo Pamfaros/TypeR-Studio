@@ -1,8 +1,10 @@
 """Exercise MAT colour reconstruction in the worker environment, without downloading weights."""
 import io
+import os
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -84,6 +86,31 @@ class WorkerTest(unittest.TestCase):
     def test_empty_mask(self):
         clean, _, _ = panel("gradient")
         self.assertTrue(np.array_equal(restore(clean, Image.new("L", clean.size), None), np.asarray(clean)))
+
+    def test_offset_multitile_mask_and_inverted_polarity(self):
+        source = Image.new("RGB", (1400, 670), (16, 56, 79))
+        mask = Image.new("L", source.size, 127)
+        # This selection crosses a tile boundary. A distant glyph needs a separate core.
+        draw = ImageDraw.Draw(mask)
+        draw.rectangle((671, 440, 1130, 450), fill=128)
+        draw.rectangle((1196, 590, 1201, 596), fill=128)
+        holes = np.asarray(mask) >= 128
+        source.paste((0, 0, 0), (0, 0, *source.size), Image.fromarray(holes))
+        original = np.array(source)
+        outputs = []
+        for inverted in (False, True):
+            submitted = Image.fromarray(255 - np.asarray(mask)) if inverted else mask
+            progress = []
+            with patch.dict(os.environ, TYPER_MAT_INVERT_MASK="1" if inverted else "0"):
+                png = infer(source, submitted, Probe(), torch, np,
+                            on_progress=lambda i, n: progress.append((i, n)))
+            result = np.asarray(Image.open(io.BytesIO(png)))
+            self.assertEqual(progress, [(1, 3), (2, 3), (3, 3)])
+            self.assertTrue(np.array_equal(result[~holes], original[~holes]))
+            self.assertTrue(np.all(result[holes].any(axis=1)))
+            outputs.append(result)
+        self.assertTrue(np.array_equal(outputs[0], outputs[1]))
+        self.assertTrue(np.array_equal(original, np.asarray(source)))
 
 
 if __name__ == "__main__":

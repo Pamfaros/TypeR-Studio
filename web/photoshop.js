@@ -13296,7 +13296,7 @@
       // The page as the model sees it: on white, without the text layers, nor the layers a
       // tool leaves out (the Bubble Reshaper's new bubble, so that the old one goes whole)
       const area = newCanvas(width, height);
-      const actx = area.getContext("2d", { willReadFrequently: true });
+      const actx = area.getContext("2d", { willReadFrequently: true, alpha: !nativePixels });
       actx.fillStyle = "#fff";
       actx.fillRect(0, 0, width, height);
       const drawn = newCanvas(width, height);

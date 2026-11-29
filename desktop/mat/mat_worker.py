@@ -62,17 +62,21 @@ def model_loader(repo, weights):
     return model, torch, np
 
 
+GROUP_RADIUS = 30
+
+
 def tiles_for_mask(remove, np):
     """Group neighboring glyphs, then split oversized selections into bounded cores.
 
     Each generator call sees local artwork at its native 512-pixel input size.
-    The full-height mask is used only to locate the affected regions.
+    The input includes a GROUP_RADIUS margin, clipped only at page edges.
     """
     import cv2
 
     # Dilation groups letters into words/sound-effects without merging distant panels.
-    dilated = cv2.dilate(remove.astype(np.uint8),
-                         cv2.getStructuringElement(cv2.MORPH_RECT, (61, 61)))
+    diameter = 2 * GROUP_RADIUS + 1
+    dilated = cv2.dilate(remove.view(np.uint8),
+                         cv2.getStructuringElement(cv2.MORPH_RECT, (diameter, diameter)))
     count, labels, stats, _ = cv2.connectedComponentsWithStats(dilated, 8)
     cores = []
     core_size = 384
@@ -111,11 +115,15 @@ def planar_fill(image, hole, np):
         return Image.new("RGB", image.size, tuple(map(int, visible[0])))
     # Fit on a bounded sample, then check *every* known pixel so a thin ink
     # line, a dot pattern or two different cel colours rejects the shortcut.
-    design = np.column_stack((x, y, np.ones(len(x))))
     stride = max(1, len(x) // 2048)
-    plane, _, rank, _ = np.linalg.lstsq(design[::stride], visible[::stride], rcond=None)
-    if rank < 3 or np.max(np.abs(design @ plane - visible)) > 1.5:
+    sample = np.column_stack((x[::stride], y[::stride], np.ones_like(x[::stride])))
+    plane, _, rank, _ = np.linalg.lstsq(sample, visible[::stride], rcond=None)
+    if rank < 3 or np.max(np.abs(sample @ plane - visible[::stride])) > 1.5:
         return None
+    for channel in range(3):
+        predicted = x * plane[0, channel] + y * plane[1, channel] + plane[2, channel]
+        if np.max(np.abs(predicted - visible[:, channel])) > 1.5:
+            return None
     out = pixels.copy()
     y, x = np.nonzero(hole)
     out[y, x] = np.clip(np.rint(x[:, None] * plane[0] + y[:, None] * plane[1] + plane[2]), 0, 255)
@@ -129,33 +137,45 @@ def context_start(start, end, page_size, side):
 
 
 def infer(image, mask, model, torch, np, on_progress=None):
-    from PIL import Image, ImageFilter
+    import cv2
+    from PIL import Image
 
-    image = image.convert("RGB")
-    mask = mask.convert("L")
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+    if mask.mode != "L":
+        mask = mask.convert("L")
     if mask.size != image.size:
         raise ValueError(f"Mask size {mask.size} != image size {image.size}")
-    remove = np.asarray(mask, dtype=np.uint8) >= 128
+    lookup = [0] * 128 + [255] * 128
     if os.environ.get("TYPER_MAT_INVERT_MASK") == "1":
-        remove = ~remove
-    if not remove.any():
+        lookup.reverse()
+    remaining = mask.point(lookup, "1")
+    bounds = remaining.getbbox()
+    if bounds is None:
         buf = io.BytesIO()
         image.save(buf, format="PNG")
         return buf.getvalue()
 
     width, height = image.size
+    # Connected-component labels cost four bytes per pixel. Keep them local
+    # while retaining the original component extents and tile boundaries.
+    ox, oy = max(0, bounds[0] - GROUP_RADIUS), max(0, bounds[1] - GROUP_RADIUS)
+    right = min(width, bounds[2] + GROUP_RADIUS)
+    bottom = min(height, bounds[3] + GROUP_RADIUS)
+    remove = np.asarray(remaining.crop((ox, oy, right, bottom)), dtype=bool)
     cores, labels = tiles_for_mask(remove, np)
     resample = getattr(Image, 'Resampling', Image)
     out = image.copy()
-    remaining = remove.copy()
-    for index, (x0, y0, x1, y1, component) in enumerate(cores, 1):
+    for index, (cx, cy, end_x, end_y, component) in enumerate(cores, 1):
+        x0, y0, x1, y1 = cx + ox, cy + oy, end_x + ox, end_y + oy
         region = (x0, y0, x1, y1)
-        core = remove[y0:y1, x0:x1] & (labels[y0:y1, x0:x1] == component)
+        region_holes = remove[cy:end_y, cx:end_x]
+        core = region_holes & (labels[cy:end_y, cx:end_x] == component)
         core_mask = Image.fromarray(core.astype(np.uint8) * 255)
-        fill = planar_fill(image.crop(region), remove[y0:y1, x0:x1], np)
+        fill = planar_fill(image.crop(region), region_holes, np)
         if fill is not None:
             out.paste(fill, region, core_mask)
-            remaining[y0:y1, x0:x1][core] = False
+            remaining.paste(0, region, core_mask)
             if on_progress:
                 on_progress(index, len(cores))
             continue
@@ -169,22 +189,21 @@ def infer(image, mask, model, torch, np, on_progress=None):
         ix0, iy0 = max(0, left), max(0, top)
         ix1, iy1 = min(width, left + side), min(height, top + side)
         context = out.crop((ix0, iy0, ix1, iy1))
-        local_hole = remaining[iy0:iy1, ix0:ix1].astype(np.uint8) * 255
+        source_mask = remaining.crop((ix0, iy0, ix1, iy1)).convert("L")
         if context.size != (side, side):
             pad = ((iy0 - top, top + side - iy1), (ix0 - left, left + side - ix1))
             context = Image.fromarray(np.pad(np.asarray(context), (*pad, (0, 0)), mode="edge"))
-            local_hole = np.pad(local_hole, pad, mode="edge")
+            source_mask = Image.fromarray(np.pad(np.asarray(source_mask), pad, mode="edge"))
         small_image = context.resize((512, 512), resample.BILINEAR)
         # Preserve even a one-pixel ink stroke when downsampling. One extra
         # model pixel shields the boundary from interpolation with the ink.
-        source_mask = Image.fromarray(local_hole)
         small_mask = source_mask.resize((512, 512), resample.BOX if side > 512 else resample.NEAREST)
-        small_mask = small_mask.filter(ImageFilter.MaxFilter(3))
-        image_array = np.asarray(small_image, dtype=np.float32)
-        keep_array = (np.asarray(small_mask) == 0).astype(np.float32)
+        # OpenCV's default dilation kernel is the same 3x3 square as a max filter.
+        grown = cv2.dilate(np.asarray(small_mask), None)
         device = next(model.parameters()).device
-        x = torch.from_numpy(image_array.transpose(2,0,1).copy()).to(device)[None]/127.5-1.0
-        keep = torch.from_numpy(keep_array.copy())[None,None].to(device)
+        rgb = torch.from_numpy(np.array(small_image)).to(device)
+        x = rgb.permute(2, 0, 1).contiguous().float().div_(127.5).sub_(1)[None]
+        keep = torch.from_numpy(grown).to(device).eq(0).float()[None, None]
         label = torch.zeros((1, model.c_dim), device=device)
         # MAT also uses dropout internally at evaluation time. Seed that as
         # well as the style vector, without changing the caller's RNG state.
@@ -202,7 +221,7 @@ def infer(image, mask, model, torch, np, on_progress=None):
         # guarantees untouched image pixels are identical to the input.
         sx0, sy0, sx1, sy1 = x0-left, y0-top, x1-left, y1-top
         out.paste(patch.crop((sx0,sy0,sx1,sy1)), (x0,y0), core_mask)
-        remaining[y0:y1, x0:x1][core] = False
+        remaining.paste(0, region, core_mask)
         del generated, x, keep, z, label
         if on_progress:
             on_progress(index, len(cores))

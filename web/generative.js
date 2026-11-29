@@ -637,34 +637,38 @@
     // FLUX still uses dimensions rounded to multiples of 16.
     const width = isMat(model) ? canvas.width : Math.max(64, Math.round(canvas.width / 16) * 16);
     const height = isMat(model) ? canvas.height : Math.max(64, Math.round(canvas.height / 16) * 16);
-    const picture = document.createElement("canvas");
-    picture.width = width;
-    picture.height = height;
-    const pctx = picture.getContext("2d");
-    pctx.imageSmoothingQuality = "high";
-    pctx.fillStyle = "#fff";
-    pctx.fillRect(0, 0, width, height);
-    pctx.drawImage(canvas, 0, 0, width, height);
+    const sourceFormat = isMat(model) && typeof canvas.toBlob === "function"
+      ? canvas.getContext?.("2d")?.getContextAttributes?.() : null;
+    let picture = canvas;
+    if (sourceFormat?.alpha !== false || sourceFormat.colorSpace !== "srgb") {
+      picture = document.createElement("canvas");
+      picture.width = width;
+      picture.height = height;
+      const pctx = picture.getContext("2d");
+      pctx.imageSmoothingQuality = "high";
+      pctx.fillStyle = "#fff";
+      pctx.fillRect(0, 0, width, height);
+      pctx.drawImage(canvas, 0, 0, width, height);
+    }
     const holes = document.createElement("canvas");
     holes.width = width;
     holes.height = height;
     const hctx = holes.getContext("2d", { willReadFrequently: true });
     hctx.fillStyle = "#fff";
     hctx.fillRect(0, 0, width, height);
-    if (mask) hctx.drawImage(mask, 0, 0, width, height);
-    else {
-      hctx.fillStyle = "#000";
-      hctx.fillRect(0, 0, width, height);
+    if (mask) {
+      hctx.drawImage(mask, 0, 0, width, height);
+      // One RGBA readback at a time, up to 4 MiB even on a tall manhwa page.
+      const rows = Math.max(1, Math.floor(1048576 / width));
+      for (let y = 0; y < height; y += rows) {
+        const shades = hctx.getImageData(0, y, width, Math.min(rows, height - y));
+        for (let i = 0; i < shades.data.length; i += 4) {
+          const v = shades.data[i] < 250 ? 255 : 0;
+          shades.data[i] = shades.data[i + 1] = shades.data[i + 2] = v;
+        }
+        hctx.putImageData(shades, 0, y);
+      }
     }
-    const shades = hctx.getImageData(0, 0, width, height);
-    for (let i = 0; i < shades.data.length; i += 4) {
-      const v = shades.data[i] < 250 ? 255 : 0;
-      shades.data[i] = v;
-      shades.data[i + 1] = v;
-      shades.data[i + 2] = v;
-      shades.data[i + 3] = 255;
-    }
-    hctx.putImageData(shades, 0, 0);
     if (androidAI) {
       try {
         const [image, mask] = await Promise.all([picture, holes].map(async (canvas) => base64Of(await pngBlob(canvas))));
