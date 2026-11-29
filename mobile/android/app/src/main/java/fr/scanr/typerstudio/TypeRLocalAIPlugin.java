@@ -6,6 +6,7 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -21,6 +22,33 @@ import java.util.concurrent.Executors;
 public class TypeRLocalAIPlugin extends Plugin {
     private static final int MAX_JSON_SIZE = 24 * 1024 * 1024;
     private final ExecutorService requests = Executors.newFixedThreadPool(2);
+    private final ExecutorService downloads = Executors.newSingleThreadExecutor();
+
+    @PluginMethod
+    public void modelStorage(PluginCall call) {
+        try {
+            File folder = ModelWeights.directory(getContext());
+            JSObject info = new JSObject();
+            info.put("path", folder.getAbsolutePath());
+            info.put("missingBytes", ModelWeights.missingBytes(folder, call.getString("model", "")));
+            call.resolve(info);
+        } catch (Exception error) {
+            call.reject(error.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void installWeights(PluginCall call) {
+        String model = call.getString("model", "");
+        downloads.execute(() -> {
+            try {
+                ModelWeights.install(ModelWeights.directory(getContext()), model);
+                call.resolve();
+            } catch (Exception error) {
+                call.reject(error.getMessage());
+            }
+        });
+    }
 
     private static int portFor(String model) {
         switch (model) {
@@ -133,6 +161,7 @@ public class TypeRLocalAIPlugin extends Plugin {
     @Override
     protected void handleOnDestroy() {
         requests.shutdownNow();
+        downloads.shutdownNow();
         super.handleOnDestroy();
     }
 }

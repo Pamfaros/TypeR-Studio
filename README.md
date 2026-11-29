@@ -29,6 +29,11 @@ All the tools typesetters and cleaners have always dreamed of, in one place.
 
 **Cleaning**
 
+- Use the **Pen Tool** (Alt+P) to trace artwork. Tap to add a corner, drag to create a curve,
+  and tap a segment to insert a point. Select a point to edit its handles or choose its type.
+  Tap the first point after placing at least three to close the path. Use **Make Selection**
+  for a clean-up or inpainting mask, **Vector Mask** to clip a layer, or **Stroke Path**
+  for an open line. TypeR keeps the editable work path when you save and reopen a PSD.
 - Detect Text finds all the text on the page, and Remove Text clears it in one click.
 - Generative Fill works with Hugging Face ZeroGPU, fal.ai and Google, and with on-device models
   (Nemesis Manhwa, plus MAT and FLUX on desktop and [Android](#android-inpainting)).
@@ -86,6 +91,24 @@ device. After setup, they can work offline. TypeR sends only the crop and mask t
 These are experimental setups for ARM64 devices. The weight sizes describe disk use.
 Allow additional free RAM for generation and start one model runtime at a time.
 
+### Android storage and uninstall
+
+Choose a local model in **Settings → Generative Fill → On this device** and tap **Download weights**.
+TypeR verifies each download against its pinned SHA-256 digest. The settings show the model folder
+on the primary storage volume, usually `/storage/emulated/0/Android/media/fr.scanr.typerstudio/models`.
+Both FLUX models share one VAE. Interrupted downloads also stay inside this package directory.
+
+A normal Android uninstall removes TypeR's model folder, bundled Nemesis, private cache, settings
+and WebView sessions. Android backup and device transfer are disabled for app data. Files you save
+through the system picker, such as PSDs and exported images, belong to the location you chose.
+Termux, its Debian environment and separately installed tools have their own storage lifecycle.
+
+**Existing installations.** Stop the runtime and open the model settings to create the new folder.
+Move the matching GGUF and VAE files from `stable-diffusion.cpp/models/` into the displayed folder.
+For MAT, move `Places_512_FullData.pkl` from the Debian environment into that same folder using
+the bind mount below. Tap **Verify weights**. Check Downloads and any old TypeR checkout for
+independent copies. Android can remove only the copies inside the TypeR package directories.
+
 ### FLUX Klein in Termux
 
 Install [Termux](https://github.com/termux/termux-app#installation). Then build the
@@ -99,27 +122,24 @@ git clone --branch master-1060-0b3b98d --recursive https://github.com/leejet/sta
 cd stable-diffusion.cpp
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF
 cmake --build build --target sd-server -j 2
-mkdir -p models
+termux-setup-storage
 ```
 
-Save the weights for the model you want to run in `models/` with their file names.
-Both need [flux2-vae.safetensors](https://huggingface.co/unsloth/FLUX.2-VAE/resolve/bda21a63a9d498e7e718221c75f0a7fed443369f/split_files/vae/flux2-vae.safetensors).
-
-- FLUX.2 Klein 4B uses [flux-2-klein-4b-Q5_K_M.gguf](https://huggingface.co/unsloth/FLUX.2-klein-4B-GGUF/resolve/a09d5bb51ac4000ccd9643d10e9db3ed14200508/flux-2-klein-4b-Q5_K_M.gguf) and [Qwen3-4B-Q4_K_M.gguf](https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/22c9fc8a8c7700b76a1789366280a6a1ad1120/Qwen3-4B-Q4_K_M.gguf).
-- FLUX 3 Klein uses [flux3-image-klein-Q4_K.gguf](https://huggingface.co/leejet/flux-3-image-klein-GGUF/resolve/1c2ad2f9b9247ccca6506a23bdb033fdb0873321/flux3-image-klein-Q4_K.gguf) and [Qwen3VL-4B-Instruct-Q4_K_M.gguf](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/1cd86afb9a95c410a6038ab3b40d8b578c892266/Qwen3VL-4B-Instruct-Q4_K_M.gguf).
-
-Start the corresponding server and leave the Termux session running while working in TypeR.
+Grant the Termux storage permission, download the weights in TypeR, and use the path shown in
+the model settings. Start the corresponding server and leave the session running.
 
 ```sh
+MODELS=/sdcard/Android/media/fr.scanr.typerstudio/models
+
 # FLUX.2 Klein 4B
 ./build/bin/sd-server --listen-ip 127.0.0.1 --listen-port 7868 \
-  --diffusion-model models/flux-2-klein-4b-Q5_K_M.gguf \
-  --llm models/Qwen3-4B-Q4_K_M.gguf --vae models/flux2-vae.safetensors
+  --diffusion-model "$MODELS/flux-2-klein-4b-Q5_K_M.gguf" \
+  --llm "$MODELS/Qwen3-4B-Q4_K_M.gguf" --vae "$MODELS/flux2-vae.safetensors"
 
 # FLUX 3 Klein
 ./build/bin/sd-server --listen-ip 127.0.0.1 --listen-port 7869 \
-  --diffusion-model models/flux3-image-klein-Q4_K.gguf \
-  --llm models/Qwen3VL-4B-Instruct-Q4_K_M.gguf --vae models/flux2-vae.safetensors
+  --diffusion-model "$MODELS/flux3-image-klein-Q4_K.gguf" \
+  --llm "$MODELS/Qwen3VL-4B-Instruct-Q4_K_M.gguf" --vae "$MODELS/flux2-vae.safetensors"
 ```
 
 ### MAT in Termux
@@ -127,22 +147,31 @@ Start the corresponding server and leave the Termux session running while workin
 Open a Debian ARM64 environment with [Termux PRoot-Distro](https://github.com/termux/proot-distro).
 
 ```sh
+termux-setup-storage
 pkg install proot-distro
 proot-distro install debian:trixie --name typer-mat
-proot-distro login typer-mat
+# Repeat the following when opening a MAT session after a TypeR update.
+MODELS=/sdcard/Android/media/fr.scanr.typerstudio/models
+TYPER_APK="$(/system/bin/pm path fr.scanr.typerstudio | sed -n 's/^package://p' | head -n 1)"
+test -r "$TYPER_APK" && proot-distro login --bind "$TYPER_APK:/tmp/typer.apk" --bind "$MODELS:/typer-models" typer-mat
 ```
 
-From inside Debian, install Python and get the TypeR code containing the Android MAT server.
+The command mounts the installed APK and its weights into Debian. If your Termux installation
+cannot query the package path, set `TYPER_APK` to the readable APK used to install this version.
+Inside Debian, install the MAT runtime dependencies once.
 
 ```sh
 apt update
 apt install -y python3 python3-venv python3-torch python3-torchvision python3-opencv git curl build-essential python3-dev libpng-dev
-git clone https://github.com/Pamfaros/TypeR-Studio.git
 git clone https://github.com/fenglinglwb/MAT.git
 python3 -m venv --system-site-packages mat-env
 mat-env/bin/pip install easydict future matplotlib scikit-image scipy click requests tqdm pyspng ninja imageio-ffmpeg timm psutil scikit-learn
-curl -fL -o Places_512_FullData.pkl https://huggingface.co/Icar/mat_places512_full/resolve/476b8ea5b3f82f1784cde1fa0578c710e4a323cd/Places_512_FullData.pkl
-mat-env/bin/python TypeR-Studio/mobile/scripts/mat-server.py --repo MAT --weights Places_512_FullData.pkl
+```
+
+Run the TypeR worker directly from the mounted APK. The checkpoint is read from the TypeR model folder.
+
+```sh
+mat-env/bin/python -c 'import runpy, sys; sys.path.insert(0, "/tmp/typer.apk/assets/typer-mat"); runpy.run_module("mat_server", run_name="__main__")' --repo MAT --weights /typer-models/Places_512_FullData.pkl
 ```
 
 The server verifies the checkpoint before loading it. Once Termux reports that the model is

@@ -461,10 +461,11 @@
     return { left, top, right, bottom };
   };
   // The point of the contours nearest to (x, y): which curve, how far along, how far away
-  const nearest = (contours, x, y) => {
+  const nearest = (contours, x, y, closed = true) => {
     let best = null;
     contours.forEach((contour, c) => {
       contour.forEach((point, i) => {
+        if (!closed && i === contour.length - 1) return;
         const bez = segmentOf(contour, i);
         let bt = 0;
         let bd = Infinity;
@@ -644,32 +645,34 @@
     return fitLoop(points, Object.assign({ tolerance, forced: options.keepCorners === false ? null : forced }, options)) || contour;
   }).filter((contour) => contour && contour.length >= 2);
   // As an SVG path: M, C, Z
-  const svgPath = (contours, f = (x, y) => [x, y]) => contours.map((contour) => {
+  const svgPath = (contours, f = (x, y) => [x, y], closed = true) => contours.map((contour) => {
     let d = "";
     contour.forEach((point, i) => {
       const [x, y] = f(point[0], point[1]);
       if (!i) d += `M${x.toFixed(2)},${y.toFixed(2)}`;
+      if (!closed && i === contour.length - 1) return;
       const next = contour[(i + 1) % contour.length];
       const [ax, ay] = f(point[4], point[5]);
       const [bx, by] = f(next[2], next[3]);
       const [nx, ny] = f(next[0], next[1]);
       d += `C${ax.toFixed(2)},${ay.toFixed(2)} ${bx.toFixed(2)},${by.toFixed(2)} ${nx.toFixed(2)},${ny.toFixed(2)}`;
     });
-    return d + "Z";
+    return closed ? d + "Z" : d;
   }).join("");
   // Onto a canvas's path, through f
-  const toPath = (ctx, contours, f = (x, y) => [x, y]) => {
+  const toPath = (ctx, contours, f = (x, y) => [x, y], closed = true) => {
     contours.forEach((contour) => {
       contour.forEach((point, i) => {
         const [x, y] = f(point[0], point[1]);
         if (!i) ctx.moveTo(x, y);
+        if (!closed && i === contour.length - 1) return;
         const next = contour[(i + 1) % contour.length];
         const [ax, ay] = f(point[4], point[5]);
         const [bx, by] = f(next[2], next[3]);
         const [nx, ny] = f(next[0], next[1]);
         ctx.bezierCurveTo(ax, ay, bx, by, nx, ny);
       });
-      ctx.closePath();
+      if (closed) ctx.closePath();
     });
   };
   // Whether (x, y) is in the filled shape (nonzero), from its outline followed finely

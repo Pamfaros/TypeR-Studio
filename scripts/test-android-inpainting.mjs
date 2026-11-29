@@ -8,11 +8,11 @@ const generative = readFileSync(new URL("../web/generative.js", import.meta.url)
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9ZtqkAAAAASUVORK5CYII=";
 const capability = (stem) => ({ model: { stem }, features_by_mode: { img_gen: { mask_image: true } } });
 
-function load({ platform = "android", available = true, request = async () => {} } = {}) {
+function load({ platform = "android", available = true, request = async () => {}, storageMethods = {} } = {}) {
   const window = {
     TypeRMobile: { platform },
     TypeRNemesis: {},
-    Capacitor: { getPlatform: () => platform, isPluginAvailable: () => available, Plugins: { TypeRLocalAI: { request } } },
+    Capacitor: { getPlatform: () => platform, isPluginAvailable: () => available, Plugins: { TypeRLocalAI: { request, ...storageMethods } } },
     localStorage: { getItem: () => null },
   };
   const runtime = vm.createContext({ window, DOMException, setTimeout });
@@ -30,6 +30,28 @@ test("Android lists the three optional runtimes while keeping Nemesis as the def
   ]);
   assert.equal(load({ platform: "ios" }).engine, undefined);
   assert.equal(load({ available: false }).engine, undefined);
+});
+
+test("weight installation is explicit, shares concurrent requests and allows retry after failure", async () => {
+  const calls = [];
+  let finish;
+  const { engine } = load({ storageMethods: {
+    modelStorage: async ({ model }) => ({ path: "/package/models", model }),
+    installWeights: ({ model }) => {
+      calls.push(model);
+      return new Promise((resolve, reject) => { finish = { resolve, reject }; });
+    },
+  } });
+  assert.equal((await engine.storage("mat-512")).model, "mat-512");
+  assert.equal(calls.length, 0);
+  const first = engine.installWeights("mat-512");
+  assert.equal(engine.installWeights("mat-512"), first);
+  finish.reject(new Error("Interrupted"));
+  await assert.rejects(first, /Interrupted/);
+  const retry = engine.installWeights("mat-512");
+  finish.resolve();
+  await retry;
+  assert.deepEqual(calls, ["mat-512", "mat-512"]);
 });
 
 test("FLUX requires the matching runtime and a mask-capable model before uploading anything", async () => {

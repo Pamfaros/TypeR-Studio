@@ -8,6 +8,8 @@ on:
       - "mobile/**"
       - "web/**"
       - "desktop/scripts/site-files.js"
+      - "desktop/mat/mat_worker.py"
+      - "scripts/test-android-inpainting.mjs"
       - "scripts/test-nemesis.mjs"
       - "scripts/test-hugging-face.mjs"
 
@@ -33,7 +35,7 @@ jobs:
         run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
       - run: npm ci
         working-directory: mobile
-      - run: node --test scripts/test-nemesis.mjs scripts/test-hugging-face.mjs
+      - run: node --test scripts/test-nemesis.mjs scripts/test-hugging-face.mjs scripts/test-android-inpainting.mjs
       - run: npm run android:apk
         working-directory: mobile
       - name: Verify debug APK
@@ -42,6 +44,8 @@ jobs:
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
           model=web/models/nemesis-manhwa.onnx
           unzip -p "$apk" "assets/public/$model" | cmp - "$model"
+          unzip -p "$apk" assets/typer-mat/mat_server.py | cmp - mobile/scripts/mat-server.py
+          unzip -p "$apk" assets/typer-mat/mat_worker.py | cmp - desktop/mat/mat_worker.py
           for file in ort.wasm.min.js ort-wasm-simd-threaded.js ort-wasm-simd-threaded.wasm; do
             unzip -t "$apk" "assets/public/web/vendor/nemesis/$file"
           done
@@ -50,14 +54,23 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Test bundled Nemesis in Android WebView
+      - name: Test Android WebView and model cleanup on uninstall
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
           arch: x86_64
           target: google_apis
           disable-animations: true
-          script: cd mobile/android && sh ./gradlew --no-daemon connectedDebugAndroidTest
+          script: |
+            (cd mobile/android && sh ./gradlew --no-daemon connectedDebugAndroidTest)
+            adb install -r mobile/android/app/build/outputs/apk/debug/app-debug.apk
+            adb shell mkdir -p /sdcard/Android/media/fr.scanr.typerstudio/models
+            adb shell touch /sdcard/Android/media/fr.scanr.typerstudio/models/test-weight.gguf
+            adb shell touch /sdcard/Android/media/fr.scanr.typerstudio/models/test-weight.gguf.part
+            adb shell touch /sdcard/Download/typer-export-test.png
+            adb uninstall fr.scanr.typerstudio
+            adb shell test ! -e /sdcard/Android/media/fr.scanr.typerstudio
+            adb shell test -f /sdcard/Download/typer-export-test.png
       - uses: actions/upload-artifact@v4
         with:
           name: TypeR-Studio-Nemesis-debug

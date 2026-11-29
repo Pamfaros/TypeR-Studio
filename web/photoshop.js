@@ -1130,8 +1130,18 @@
     return changed ? layers : null;
   };
   // The zones of a page that moved by (ox, oy), or whose size changed
-  const surfacesShifted = (doc, ox, oy) => (surfacesOf(doc.state).length ? { surfaces: surfacesOf(doc.state).map((zone) => Object.assign({}, zone, { corners: zone.corners.map(([x, y]) => [x + ox, y + oy]) })) } : null);
-  const surfacesScaled = (doc, sx, sy) => (surfacesOf(doc.state).length ? { surfaces: surfacesOf(doc.state).map((zone) => Object.assign({}, zone, { corners: zone.corners.map(([x, y]) => [x * sx, y * sy]), unit: [zone.unit[0] * sx, zone.unit[1] * sy] })) } : null);
+  const mappedPaths = (doc, map, scaleUnit) => {
+    const change = {};
+    const zones = surfacesOf(doc.state);
+    if (zones.length) change.surfaces = zones.map(zone => ({
+      ...zone, corners: zone.corners.map(([x, y]) => map(x, y)), unit: scaleUnit ? scaleUnit(...zone.unit) : zone.unit,
+    }));
+    const path = doc.state.penPath;
+    if (path) change.penPath = { ...path, nodes: window.TypeROutline.mapped([path.nodes], map)[0] };
+    return change;
+  };
+  const surfacesShifted = (doc, ox, oy) => mappedPaths(doc, (x, y) => [x + ox, y + oy]);
+  const surfacesScaled = (doc, sx, sy) => mappedPaths(doc, (x, y) => [x * sx, y * sy], (x, y) => [x * sx, y * sy]);
 
   /* ------------------------------ a letter reshaped ----------------------------- */
 
@@ -6714,7 +6724,7 @@
 
   const newRaster = (name, fields) => Object.assign({ id: newId(), kind: "raster", name, visible: true, opacity: 1, blend: "normal", bitmap: null, left: 0, top: 0, dx: 0, dy: 0, paint: NONE, group: null }, fields);
 
-  const createDoc = ({ name, path, width, height, resolution, layers, handle, psd, stamp, idml, surfaces }) => {
+  const createDoc = ({ name, path, width, height, resolution, layers, handle, psd, stamp, idml, surfaces, penPath }) => {
     const doc = {
       id: newId(),
       name,
@@ -6737,6 +6747,7 @@
     };
     // The perspective zones its file kept
     if (surfaces && surfaces.length) doc.state.surfaces = surfaces.map((zone) => Object.assign({}, zone, { id: newId() }));
+    if (penPath) doc.state.penPath = penPath;
     const top = doc.state.layers[doc.state.layers.length - 1];
     if (top) doc.state.activeIds = [top.id];
     pushHistory(doc, "Open");
@@ -11070,6 +11081,53 @@
       if (!selection) return mode && mode !== "new" ? null : ops.deselect();
       return ops.userSelection(selection, "Elliptical Marquee", mode);
     },
+    setPenPath(path) {
+      if (app.doc) commitState(app.doc, "Pen Tool", { penPath: path });
+    },
+    applyPenPath(action) {
+      const doc = app.doc;
+      const path = doc?.state.penPath;
+      if (!path || path.nodes.length < 2 || (action !== "stroke" && !path.closed)) return false;
+      if (action === "mask") return ops.addVectorMask("pen");
+      const stroke = action === "stroke";
+      const width = stroke ? Math.max(1, app.brush.size) : 0;
+      // Control points bound the whole curve, including the ends of an open stroke.
+      let left = doc.width, right = 0, top = doc.height, bottom = 0;
+      for (const node of path.nodes) {
+        for (let k = 0; k < 6; k += 2) {
+          left = Math.min(left, node[k]); right = Math.max(right, node[k]);
+          top = Math.min(top, node[k + 1]); bottom = Math.max(bottom, node[k + 1]);
+        }
+      }
+      left = Math.max(0, Math.floor(left - width / 2));
+      top = Math.max(0, Math.floor(top - width / 2));
+      right = Math.min(doc.width, Math.ceil(right + width / 2));
+      bottom = Math.min(doc.height, Math.ceil(bottom + width / 2));
+      if (right <= left || bottom <= top) return false;
+      const canvas = document.createElement("canvas");
+      canvas.width = right - left;
+      canvas.height = bottom - top;
+      const ctx = canvas.getContext("2d");
+      ctx.translate(-left, -top);
+      window.TypeROutline.toPath(ctx, [path.nodes], undefined, path.closed);
+      ctx.fillStyle = ctx.strokeStyle = `rgb(${app.fg.r},${app.fg.g},${app.fg.b})`;
+      if (stroke) {
+        ctx.lineWidth = width;
+        ctx.lineCap = ctx.lineJoin = "round";
+        ctx.stroke();
+      } else ctx.fill("evenodd");
+      if (action !== "selection") return ops.newLayer(stroke ? "Stroke Path" : "Fill Path", undefined, { bitmap: canvas, left, top });
+      const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      const mask = new Uint8Array(canvas.width * canvas.height);
+      for (let i = 0; i < mask.length; i++) mask[i] = pixels[i * 4 + 3] >= 128 ? 1 : 0;
+      const incoming = fromBoxMask(mask, left, top, canvas.width, canvas.height, "pen");
+      if (!incoming) return false;
+      const mode = app.selectionMode || "new";
+      const existing = doc.state.selection;
+      const result = mode === "new" ? incoming : existing ? combineSelections(doc, existing, incoming, mode) : mode === "add" ? incoming : null;
+      ops.quietSelection(result, "Selection from Path");
+      return true;
+    },
     lasso(points, mode, name = "Lasso") {
       const doc = app.doc;
       if (!doc || points.length < 3) return mode && mode !== "new" ? null : ops.deselect();
@@ -12059,6 +12117,10 @@
         const k = 0.5522847498;
         const smooth = (x, y, hx, hy) => ({ linked: true, points: [x - hx, y - hy, x, y, x + hx, y + hy] });
         paths = [{ open: false, operation: "combine", fillRule: "even-odd", knots: [smooth(cx, top, -rx * k, 0), smooth(right, cy, 0, -ry * k), smooth(cx, bottom, rx * k, 0), smooth(left, cy, 0, ry * k)] }];
+      } else if (kind === "pen") {
+        const path = doc.state.penPath;
+        if (!path?.closed) return false;
+        paths = [{ open: false, operation: "combine", fillRule: "even-odd", knots: path.nodes.map(([x,y,ix,iy,ox,oy,smooth]) => ({ linked: Boolean(smooth), points: [ix,iy,x,y,ox,oy] })) }];
       } else if (kind === "selection") {
         paths = selection.rings.map((ring, index) => ({ open: false, operation: index ? undefined : "combine", fillRule: "even-odd", knots: ring.map(([x, y]) => corner(x, y)) }));
       }

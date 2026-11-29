@@ -70,5 +70,16 @@
     }
   };
 
-  window.TypeRAndroidInpainting = { portFor, check, run };
+  const installs = new Map();
+  const installWeights = (model) => {
+    if (!installs.has(model)) {
+      installs.set(model, native.installWeights({ model }).finally(() => installs.delete(model)));
+    }
+    return installs.get(model);
+  };
+  window.TypeRAndroidInpainting = {
+    portFor, check, run,
+    storage: (model) => native.modelStorage({ model }),
+    installWeights,
+  };
 })();

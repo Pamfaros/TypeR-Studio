@@ -6,6 +6,7 @@ Only load trusted .pkl model files (Python pickle can run arbitrary code).
 """
 import argparse
 import base64
+from contextlib import nullcontext
 import io
 import json
 import os
@@ -44,7 +45,7 @@ def model_loader(repo, weights):
         raise RuntimeError("CUDA selected, but no supported NVIDIA GPU/driver was detected")
     device = torch.device("cuda" if requested != "cpu" and torch.cuda.is_available() else "cpu")
     print(f"MAT inference device: {device}", file=sys.stderr)
-    with dnnlib.util.open_url(weights) as file:
+    with (nullcontext(weights) if hasattr(weights, "read") else dnnlib.util.open_url(weights)) as file:
         saved = legacy.load_network_pkl(file)["G_ema"].to(device).eval().requires_grad_(False)
     model = Generator(z_dim=512, c_dim=0, w_dim=512, img_resolution=512, img_channels=3).to(device).eval().requires_grad_(False)
     def named_params_and_buffers(module):

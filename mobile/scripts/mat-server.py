@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sys
 import threading
+import tempfile
 import traceback
 from uuid import uuid4
 
@@ -147,17 +148,19 @@ def main():
     parser.add_argument("--weights", type=Path, required=True)
     args = parser.parse_args()
 
-    checksum = hashlib.sha256()
-    with args.weights.open("rb") as weights:
-        for chunk in iter(lambda: weights.read(1024 * 1024), b""):
-            checksum.update(chunk)
-    if checksum.hexdigest() != CHECKPOINT_SHA256:
-        parser.error("The MAT checkpoint does not match the expected Places_512_FullData.pkl.")
-
     os.environ["TYPER_MAT_DEVICE"] = "cpu"
     sys.path.insert(0, str(args.repo.resolve()))
     with ThreadingHTTPServer(("127.0.0.1", 7870), MatHandler) as server:
-        server.jobs = MatJobs(model_loader(str(args.repo.resolve()), str(args.weights.resolve())))
+        # The source is shared with Termux. Deserialize only the bytes we hashed.
+        with tempfile.TemporaryFile() as verified, args.weights.open("rb") as weights:
+            checksum = hashlib.sha256()
+            for chunk in iter(lambda: weights.read(1024 * 1024), b""):
+                checksum.update(chunk)
+                verified.write(chunk)
+            if checksum.hexdigest() != CHECKPOINT_SHA256:
+                parser.error("The MAT checkpoint does not match the expected Places_512_FullData.pkl.")
+            verified.seek(0)
+            server.jobs = MatJobs(model_loader(str(args.repo.resolve()), verified))
         print("TypeR MAT ready on 127.0.0.1:7870", flush=True)
         server.serve_forever()
 

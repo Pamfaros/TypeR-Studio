@@ -573,6 +573,12 @@
   // and the texts taken off them, told by their name and their words
   const surfacesForSave = (doc) => PS().surfacesOf(doc).map(({ corners, unit, wide, found }) => ({ corners, unit, wide, found }));
   const offSurfaceForSave = (doc) => doc.state.layers.filter((layer) => layer.kind === "text" && layer.offSurface).map((layer) => ({ name: layer.name, text: layer.params.layerText.textKey }));
+  const penPathOfXmp = (xmp) => {
+    const [path] = listOfXmp(xmp, "penpath");
+    if (!path || typeof path.closed !== "boolean" || !Array.isArray(path.nodes) || !path.nodes.length) return null;
+    if (path.closed && path.nodes.length < 2) return null;
+    return path.nodes.every(p => Array.isArray(p) && p.length === 7 && p.every(Number.isFinite)) ? path : null;
+  };
   const surfacesOfXmp = (xmp) => listOfXmp(xmp, "surfaces")
     .filter((zone) => zone && Array.isArray(zone.corners) && zone.corners.length === 4 && zone.corners.every((corner) => Array.isArray(corner) && corner.length === 2 && corner.every(Number.isFinite))
       && Array.isArray(zone.unit) && zone.unit.length === 2 && zone.unit.every((value) => value > 0))
@@ -1028,7 +1034,7 @@
     delete source.children;
     delete source.canvas;
     delete source.imageData;
-    return { width: psd.width, height: psd.height, resolution, layers, psd: { source }, missingFonts: missing, notes, surfaces: surfacesOfXmp(psd.imageResources && psd.imageResources.xmpMetadata) };
+    return { width: psd.width, height: psd.height, resolution, layers, psd: { source }, missingFonts: missing, notes, penPath: penPathOfXmp(psd.imageResources?.xmpMetadata), surfaces: surfacesOfXmp(psd.imageResources && psd.imageResources.xmpMetadata) };
   };
 
   // What FontScanR wants from a file: its text layers, without decoding a single pixel.
@@ -1710,7 +1716,8 @@
     delete imageResources.thumbnail;
     delete imageResources.thumbnailRaw;
     const sfx = window.TypeRSFX ? window.TypeRSFX.recipesForSave(doc) : [];
-    const xmp = xmpWithList(xmpWithList(xmpWithList(xmpWithSfx(imageResources.xmpMetadata, sfx), "warps", warpsForSave(doc)), "surfaces", surfacesForSave(doc)), "offsurface", offSurfaceForSave(doc));
+    const metadata = xmpWithList(xmpWithList(xmpWithList(xmpWithSfx(imageResources.xmpMetadata, sfx), "warps", warpsForSave(doc)), "surfaces", surfacesForSave(doc)), "offsurface", offSurfaceForSave(doc));
+    const xmp = xmpWithList(metadata, "penpath", doc.state.penPath ? [doc.state.penPath] : []);
     if (xmp === undefined) delete imageResources.xmpMetadata;
     else imageResources.xmpMetadata = xmp;
     const root = Object.assign({}, source, { width: doc.width, height: doc.height, bitsPerChannel: 8, canvas: composite, children, imageResources });

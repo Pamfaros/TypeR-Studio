@@ -100,6 +100,7 @@
     // Lucide's bandage, turned as Photoshop's
     heal: SVG('<g transform="rotate(-45 12 12) translate(1.2 1.2) scale(0.9)"><path d="M10 10.01h.01"/><path d="M10 14.01h.01"/><path d="M14 10.01h.01"/><path d="M14 14.01h.01"/><path d="M18 6v12"/><path d="M6 6v12"/><rect x="2" y="6" width="20" height="12" rx="2"/></g>'),
     patch: SVG('<path d="M4 7L9 3L17 5L21 12L16 20L8 21L3 15Z"/><path d="M9 9L15 15M15 9L9 15"/>'),
+    pen: SVG('<path d="m3 21 4-12 9-4 4 4-4 9-13 3zm0 0 8-8M14 6l5 5"/><circle cx="12" cy="12" r="1.5"/>'),
     // Photoshop's three: Lucide's droplet, a narrow cone on its grid, and its pointer, turned
     blur: SVG('<path d="M12 22a7 7 0 0 0 7-7c0-2-1-3.9-3-5.5s-3.5-4-4-6.5c-.5 2.5-2 4.9-4 6.5C6 10.1 5 12 5 15a7 7 0 0 0 7 7z"/>'),
     sharpen: SVG('<path d="M11.1 3.6a1 1 0 0 1 1.8 0l5.6 16a1 1 0 0 1-.9 1.4H6.4a1 1 0 0 1-.9-1.4z"/>'),
@@ -1408,6 +1409,10 @@
       drawCrop(framing);
       return;
     }
+    if (app.tool === "pen") {
+      window.TypeRPen.draw(ui.handles, gesture);
+      return;
+    }
     const typing = !ui.editor.hidden && editing;
     // On a touch screen a pasted text can be handled right away, without changing tool
     const wandShows = Shell.touch && app.tool === "wand";
@@ -2435,6 +2440,7 @@
     // name and its hint. U, Photoshop's shapes, since Shift+J is the Spot Healing Brush's.
     ["reshape", "Bubble Reshaper (experimental)", "U"],
     ["eyedropper", "Eyedropper", "I"],
+    ["pen", "Pen Tool", "Alt+P"],
     ["text", "Type", "T"],
     ["sfx", "SFX", "K"],
     // Auto Perspective (perspective.js, perspective-tool.js): P, which Photoshop gives its Pen;
@@ -2451,6 +2457,7 @@
   const TYPING_HINT = "Handles: the text box, the text flows again. Cmd + handle: the text size. Just outside: turn. A little further: move. Esc or Cmd+Enter: done.";
   const TRANSFORM_HINT = "Handle: scale. Outside: rotate. Inside: move. Shift: free shape, 15° steps. Alt: from the middle. Cmd + handle: skew. Enter: apply. Esc: cancel.";
   const TOOL_HINT = {
+    pen: "Tap to place a corner or drag to create a curve. Tap the first anchor to close the path. Drag anchors or handles to edit. Tap a segment to insert an anchor.",
     move: "Drag to move, live. Arrows: 1 px, Shift: 10 px. Side points: the text box. Corners: the text size. Double-click: edit.",
     rectangle: "Drag. Shift while dragging: a square. Alt while dragging: from the centre. Space while dragging: move it. Shift before: add, Alt before: subtract.",
     ellipse: "Drag. Shift while dragging: a circle. Alt while dragging: from the centre. Space while dragging: move it. Shift before: add, Alt before: subtract.",
@@ -2546,6 +2553,10 @@
   };
 
   const setTool = (tool) => {
+    if (gesture?.kind === "pen" && tool !== "pen") {
+      if (ui.stage.hasPointerCapture(gesture.id)) ui.stage.releasePointerCapture(gesture.id);
+      gesture = null;
+    }
     if (app.tool === "patch" && tool !== "patch") cancelPatchGesture("tool-change");
     if (!ui.editor.hidden && tool !== "text") endEdit();
     // A frame worked on is cropped on the way out. One that only opened on a selection isn't.
@@ -4860,9 +4871,39 @@
         const status = document.createElement("span");
         status.className = "gensettings__local";
         price.append(" ", status);
-        Gen.androidReady(model).then((ready) => {
+        const runtimeReady = Gen.androidReady(model);
+        runtimeReady.then((ready) => {
           status.textContent = T(ready ? "Local runtime is ready." : "Local runtime is offline or has the wrong model.");
         });
+        const storage = document.createElement("span");
+        storage.className = "gensettings__local";
+        price.append(" ", storage);
+        window.TypeRAndroidInpainting.storage(model).then(({ path, missingBytes }) => {
+          storage.textContent = fill(T("Android removes weights in {path} when you uninstall TypeR."), { path }) + " ";
+          if (missingBytes) runtimeReady.then((ready) => {
+            if (ready) status.textContent = T("The runtime is running with weights missing from this folder. Move your existing weights here for automatic removal.");
+          });
+          const install = document.createElement("button");
+          install.type = "button";
+          install.className = "btn btn--small";
+          install.textContent = missingBytes
+            ? fill(T("Download weights ({size})"), { size: sizeText(missingBytes) })
+            : T("Verify weights");
+          install.addEventListener("click", async () => {
+            install.disabled = true;
+            const original = install.textContent;
+            install.textContent = T("Preparing model files…");
+            try {
+              await window.TypeRAndroidInpainting.installWeights(model);
+              if (storage.isConnected) showPrice();
+            } catch (error) {
+              status.textContent = error.message;
+              install.textContent = original;
+              install.disabled = false;
+            }
+          });
+          storage.append(install);
+        }).catch((error) => { storage.textContent = error.message; });
       } else if (service === "adobe") {
         price.textContent = model !== "firefly-fill"
           ? fill(T("{model} edits the image from your prompt; TypeR keeps the result inside your selection. With no prompt, it removes lettering. Uses Adobe premium generative credits. Photoshop can stay closed."), { model: modelName({ service, custom }, model) })
@@ -6150,7 +6191,8 @@
   // Edit > Generative Fill…: the bar's prompt, or a dialog where the bar isn't shown
   const openGenerative = async () => {
     if (!Gen || !hasSelection() || pixelsOnly()) return;
-    if (settings.taskBar && !Shell.touch) {
+    // Text and review controls can take the bar even with an active pixel selection.
+    if (!taskBar.hidden && taskBar.querySelector(".ctxbar__open-gen, .ctxbar__prompt")) {
       gen.open = true;
       gen.focus = true;
       taskBarKey = "";
@@ -6203,15 +6245,10 @@
     if (!gen.open) {
       const start = document.createElement("button");
       start.type = "button";
-      start.className = "ctxbar__gen";
+      start.className = "ctxbar__gen ctxbar__open-gen";
       start.innerHTML = ICON.sparkles;
       start.append(T("Generative Fill"));
-      start.addEventListener("click", () => {
-        gen.open = true;
-        gen.focus = true;
-        taskBarKey = "";
-        schedule(false);
-      });
+      start.addEventListener("click", openGenerative);
       taskBar.append(start, separator(), deselect, separator(), hide);
       return;
     }
@@ -7235,7 +7272,7 @@
     // A transform or a warp under way: the bar shows its numbers, built again every time as before
     if (transform || warpedLayer()) return "live:" + nextToken++;
     const active = doc ? doc.state.layers.filter((layer) => doc.state.activeIds.includes(layer.id)) : [];
-    return [app.tool, doc ? doc.id : "", Fonts.generation, settings.hiddenChars ? 1 : 0, editing ? editing.id + ":" + (editRange() || []).join("-") : "", active.map((layer) => layer.id + ":" + tokenOf(layer)).join(","), tokenOf(app.textDefaults)].join("|");
+    return [app.tool, doc ? doc.id : "", app.tool === "pen" ? tokenOf(doc?.state.penPath) : 0, Fonts.generation, settings.hiddenChars ? 1 : 0, editing ? editing.id + ":" + (editRange() || []).join("-") : "", active.map((layer) => layer.id + ":" + tokenOf(layer)).join(","), tokenOf(app.textDefaults)].join("|");
   };
   const renderOptions = () => {
     const bar = ui.options;
@@ -7262,11 +7299,12 @@
       return;
     }
     if (tool === "sfx" && window.TypeRSFX) window.TypeRSFX.options(bar);
+    if (tool === "pen") window.TypeRPen.options(bar);
     if (tool === "reshape" && window.TypeRReshapeTool) window.TypeRReshapeTool.options(bar);
     if (tool === "perspective" && window.TypeRPerspectiveTool) window.TypeRPerspectiveTool.options(bar);
     // Patch manages its own options (sample mode, feather, blend), not brush size or selection paste.
     if (tool === "patch" && window.TypeRPatchTool && typeof window.TypeRPatchTool.options === "function") window.TypeRPatchTool.options(bar);
-    if (SELECTION_TOOLS.has(tool) || (Shell.touch && tool === "patch")) {
+    if (SELECTION_TOOLS.has(tool) || tool === "pen" || (Shell.touch && tool === "patch")) {
       const modes = document.createElement("span");
       modes.className = "obar__group";
       [["new", "modeNew", "New selection"], ["add", "modeAdd", "Add to selection"], ["subtract", "modeSub", "Subtract from selection"], ["intersect", "modeInt", "Intersect with selection"]].forEach(([value, icon, title]) => {
@@ -7483,7 +7521,7 @@
   // and fingers pan.
   let multi = null;
   let penSeen = false;
-  const DRAWN_TOOLS = new Set(["brush", "eraser", "rectangle", "ellipse", "lasso", "polygon", "heal", "patch", "gradient", "blur", "sharpen", "smudge"]);
+  const DRAWN_TOOLS = new Set(["pen", "brush", "eraser", "rectangle", "ellipse", "lasso", "polygon", "heal", "patch", "gradient", "blur", "sharpen", "smudge"]);
   const isFinger = (event) => Shell.touch && event.pointerType !== "mouse";
 
   const selectionMode = (event) => {
@@ -8316,6 +8354,13 @@
         return;
       }
     }
+    if (tool === "pen") {
+      gesture = window.TypeRPen.down(event, point, base);
+      if (gesture) ui.stage.setPointerCapture(event.pointerId);
+      schedule(false);
+      event.preventDefault();
+      return;
+    }
     if (tool === "patch") {
       const patch = window.TypeRPatchTool;
       if (!patch || typeof patch.down !== "function") {
@@ -8560,6 +8605,11 @@
       return;
     }
     const current = gesture;
+    if (current.kind === "pen") {
+      window.TypeRPen.move(current, event, toDoc(event));
+      schedule(false);
+      return;
+    }
     if (current.kind === "reshape") {
       if (Math.hypot(event.clientX - current.x, event.clientY - current.y) > current.slop) current.moved = true;
       if (current.moved) window.TypeRReshapeTool.move(current, event, toDoc(event));
@@ -8849,6 +8899,10 @@
     }
     if (kind === "reshape") {
       window.TypeRReshapeTool.up(current, event, point, cancelled);
+      return;
+    }
+    if (kind === "pen") {
+      if (!cancelled) window.TypeRPen.up(current, event, point);
       return;
     }
     if (kind === "perspective") {
@@ -20289,6 +20343,12 @@
       event.preventDefault();
       return;
     }
+    if (app.tool === "pen" && !fromPanel && !inMenu && !isField(event.target) && !transformOf()
+      && !event.target.closest?.("dialog") && !(event.key === "Enter" && event.target.closest?.("button"))
+      && window.TypeRPen.key(event)) {
+      event.preventDefault();
+      return;
+    }
     if (!fromPanel && !inMenu && !isField(event.target) && app.tool === "patch" && window.TypeRPatchTool) {
       if (event.key === "Escape" && cancelPatchGesture("escape")) {
         event.preventDefault();
@@ -20753,7 +20813,7 @@
     refreshedFor = key;
     queueMicrotask(() => { refreshedFor = null; });
     renderAfterState();
-    if (gesture === null && (app.tool === "move" || app.tool === "text") && optionsSignature() !== optionsShown) renderOptions();
+    if (gesture === null && (app.tool === "move" || app.tool === "text" || app.tool === "pen") && optionsSignature() !== optionsShown) renderOptions();
   };
   PS.on((type, detail) => {
     if (type === "saved" || type === "history" || type === "document") watchSpreads(type, detail);

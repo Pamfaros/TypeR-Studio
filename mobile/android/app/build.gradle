@@ -1,6 +1,17 @@
 apply plugin: 'com.android.application'
 
+// Termux imports these two modules directly from the installed APK.
+def matAssets = layout.buildDirectory.dir("generated/typerMatAssets")
+def stageMatRuntime = tasks.register("stageMatRuntime", Sync) {
+    into(matAssets)
+    into("typer-mat") {
+        from("../../scripts/mat-server.py") { rename { "mat_server.py" } }
+        from("../../../desktop/mat/mat_worker.py")
+    }
+}
+
 android {
+    sourceSets.main.assets.srcDir(matAssets)
     namespace = "fr.scanr.typerstudio"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
@@ -43,6 +54,8 @@ dependencies {
 }
 
 apply from: 'capacitor.build.gradle'
+
+tasks.named("preBuild").configure { dependsOn(stageMatRuntime) }
 
 try {
     def servicesJSON = file('google-services.json')
