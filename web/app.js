@@ -4769,6 +4769,7 @@
   // A service as people read it: the local one in their language
   const serviceName = (name) => (Gen.isLocal(name) ? T("On this device") : Gen.SERVICES[name].name);
   const modelName = (settings, model = Gen.modelOf(settings)) => (Gen.modelsOf(settings).find(([id]) => id === model) || [model, model])[1];
+  const usesNativePixels = (service, model) => Gen.isLocal(service) && (model === Gen.NEMESIS_ID || Gen.isMat(model));
   // A download's size, as the system shows it
   const sizeText = (bytes) => {
     const big = bytes >= 1e9;
@@ -4853,10 +4854,12 @@
     // Each model with what a picture costs, and the quality for those priced by it
     const qualitySelect = document.createElement("select");
     const qualityField = field(T("Quality"), qualitySelect);
+    const tonesCard = document.createElement("div");
     const price = hint("");
     const QUALITY_NAMES = { very_low: T("Very low"), low: T("Low"), medium: T("Medium"), high: T("High") };
     const showPrice = () => {
       const model = modelSelect.value;
+      tonesCard.hidden = usesNativePixels(service, model);
       const one = Gen.priceOf({ quality }, service, model);
       const qualities = Gen.qualitiesOf(service, model);
       qualityField.hidden = !qualities;
@@ -5199,7 +5202,6 @@
     tonesName.textContent = T("Match the page's tones");
     tonesText.append(tonesName, hint(T("Brings what the model draws to the brightness of the page around it, so the filled areas don't show up lighter or darker.")));
     tonesRow.append(tonesText, tonesSwitch);
-    const tonesCard = document.createElement("div");
     tonesCard.className = "set__card";
     tonesCard.appendChild(tonesRow);
     pane.appendChild(tonesCard);
@@ -5426,6 +5428,7 @@
     job.started = Date.now();
     renderGenTray();
     const model = Gen.modelOf(job.account);
+    const nativePixels = usesNativePixels(job.account.service, model);
     try {
       const result = await ops.generativeFill({
         doc: job.doc,
@@ -5435,9 +5438,9 @@
         name: job.name || (model === Gen.NEMESIS_ID ? "Nemesis Manhwa" : job.prompt ? job.prompt.replace(/\s+/g, " ").slice(0, 60) : T("Generative Fill")),
         ratios: Gen.ratiosFor(model),
         inPlace: Gen.drawsInPlace(job.account),
-        nativePixels: model === Gen.NEMESIS_ID,
+        nativePixels,
         restoreLettering: job.account.service === Gen.HF_SERVICE && !job.prompt?.trim(),
-        matchTones: model !== Gen.NEMESIS_ID && job.account.matchTones !== false,
+        matchTones: !nativePixels && job.account.matchTones !== false,
         longest: Gen.longestFor(job.account),
         folder: job.folder,
         settle: settleFor(job),

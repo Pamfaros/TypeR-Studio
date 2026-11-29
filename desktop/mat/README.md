@@ -162,6 +162,18 @@ desktop/dist-mat/TypeR-Studio-MAT-Setup-<version>.exe
 
 ## 6. Model, mask, and inpainting behavior
 
+### Colour manhwa
+
+TypeR sends the selection and nearby artwork to MAT at the page's original resolution.
+The desktop worker and the Android Termux server share the same reconstruction code.
+The editor skips its generic brightness correction for these results.
+
+For small selections, the worker checks whether one colour or a linear RGB gradient fits the visible pixels around the hole. It accepts a gradient only with background on every side and a maximum error of 1.5 levels per channel on the 0–255 scale. For artwork outside these limits, MAT receives a local 512×512 input. Its smallest window spans 256 source pixels. At the image border, padding repeats the nearest page pixels. The network sees a slightly wider hole to account for resampling. Only the pixels in the submitted mask are pasted back.
+
+The worker uses a seed of 240 for the style vector and internal dropout, constant noise, and a style truncation of 0.5 with the existing Places checkpoint.
+
+### Integration notes
+
 - The model ID across the UI and backend is **`mat-512`**; its display name is **`MAT (Mask-Aware Transformer)`**.
 - MAT **does not accept a text prompt**; any supplied prompt text is ignored.
 - At the TypeR/JavaScript boundary, the mask convention is **white = repaint, black = preserve**. MAT internally expects **0 = repaint, 1 = preserve**. Incorrect polarity causes the wrong area to be filled.

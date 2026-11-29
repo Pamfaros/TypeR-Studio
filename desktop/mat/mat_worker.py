@@ -46,7 +46,9 @@ def model_loader(repo, weights):
     device = torch.device("cuda" if requested != "cpu" and torch.cuda.is_available() else "cpu")
     print(f"MAT inference device: {device}", file=sys.stderr)
     with (nullcontext(weights) if hasattr(weights, "read") else dnnlib.util.open_url(weights)) as file:
-        saved = legacy.load_network_pkl(file)["G_ema"].to(device).eval().requires_grad_(False)
+        # Copy directly from the checkpoint to the runtime model. Moving both
+        # generators to CUDA briefly costs an extra full set of weights.
+        saved = legacy.load_network_pkl(file)["G_ema"].eval().requires_grad_(False)
     model = Generator(z_dim=512, c_dim=0, w_dim=512, img_resolution=512, img_channels=3).to(device).eval().requires_grad_(False)
     def named_params_and_buffers(module):
         return list(module.named_parameters()) + list(module.named_buffers())
@@ -63,7 +65,7 @@ def model_loader(repo, weights):
 def tiles_for_mask(remove, np):
     """Group neighboring glyphs, then split oversized selections into bounded cores.
 
-    No whole-page downscale: every inference sees a local 512-768 px context.
+    Each generator call sees local artwork at its native 512-pixel input size.
     The full-height mask is used only to locate the affected regions.
     """
     import cv2
@@ -90,8 +92,44 @@ def tiles_for_mask(remove, np):
     return cores, labels
 
 
-def infer(image, mask, model, torch, np, on_progress=None):
+def planar_fill(image, hole, np):
+    """Fit small cel fills and linear RGB gradients to their visible background."""
     from PIL import Image
+    height, width = hole.shape
+    # Require visible context on all four sides. Splits of a larger hole,
+    # selections at the page edge and ambiguous surroundings go through MAT.
+    if max(width, height) > 256 or min(width, height) < 9:
+        return None
+    if any(edge.any() for edge in (hole[:4], hole[-4:], hole[:, :4], hole[:, -4:])):
+        return None
+    y, x = np.nonzero(~hole)
+    if len(x) < hole.size // 2:
+        return None
+    pixels = np.asarray(image)
+    visible = pixels[y, x]
+    if np.all(visible == visible[0]):
+        return Image.new("RGB", image.size, tuple(map(int, visible[0])))
+    # Fit on a bounded sample, then check *every* known pixel so a thin ink
+    # line, a dot pattern or two different cel colours rejects the shortcut.
+    design = np.column_stack((x, y, np.ones(len(x))))
+    stride = max(1, len(x) // 2048)
+    plane, _, rank, _ = np.linalg.lstsq(design[::stride], visible[::stride], rcond=None)
+    if rank < 3 or np.max(np.abs(design @ plane - visible)) > 1.5:
+        return None
+    out = pixels.copy()
+    y, x = np.nonzero(hole)
+    out[y, x] = np.clip(np.rint(x[:, None] * plane[0] + y[:, None] * plane[1] + plane[2]), 0, 255)
+    return Image.fromarray(out)
+
+
+def context_start(start, end, page_size, side):
+    if page_size < side:
+        return (page_size - side) // 2
+    return min(max(0, (start + end - side) // 2), page_size - side)
+
+
+def infer(image, mask, model, torch, np, on_progress=None):
+    from PIL import Image, ImageFilter
 
     image = image.convert("RGB")
     mask = mask.convert("L")
@@ -109,43 +147,62 @@ def infer(image, mask, model, torch, np, on_progress=None):
     cores, labels = tiles_for_mask(remove, np)
     resample = getattr(Image, 'Resampling', Image)
     out = image.copy()
+    remaining = remove.copy()
     for index, (x0, y0, x1, y1, component) in enumerate(cores, 1):
-        # Context is 512px for small groups; up to 768px for bigger ones.
-        # Never resize the *entire* page to the MAT 512px input.
+        region = (x0, y0, x1, y1)
+        core = remove[y0:y1, x0:x1] & (labels[y0:y1, x0:x1] == component)
+        core_mask = Image.fromarray(core.astype(np.uint8) * 255)
+        fill = planar_fill(image.crop(region), remove[y0:y1, x0:x1], np)
+        if fill is not None:
+            out.paste(fill, region, core_mask)
+            remaining[y0:y1, x0:x1][core] = False
+            if on_progress:
+                on_progress(index, len(cores))
+            continue
+
+        # Give small lettering more of the 512px model input. Shift the
+        # window onto real artwork first and replicate edges on narrow pages.
         core_span = max(x1 - x0, y1 - y0)
-        side = max(512, min(768, int(round(core_span * 1.7))))
-        left = int(round((x0 + x1 - side) / 2))
-        top = int(round((y0 + y1 - side) / 2))
+        side = max(256, int(round(core_span * 1.7)))
+        left = context_start(x0, x1, width, side)
+        top = context_start(y0, y1, height, side)
         ix0, iy0 = max(0, left), max(0, top)
         ix1, iy1 = min(width, left + side), min(height, top + side)
-        context = Image.new('RGB', (side, side), 'white')
-        source_mask = Image.new('L', (side, side), 0)
-        # Include already reconstructed neighbors as context, but write only masked
-        # pixels in this tile's core into the final result.
-        context.paste(out.crop((ix0, iy0, ix1, iy1)), (ix0-left, iy0-top))
-        local_hole = Image.fromarray(remove[iy0:iy1, ix0:ix1].astype(np.uint8)*255, 'L')
-        source_mask.paste(local_hole, (ix0-left, iy0-top))
-
-        small_image = context.resize((512,512), resample.LANCZOS)
-        small_mask = source_mask.resize((512,512), resample.NEAREST)
+        context = out.crop((ix0, iy0, ix1, iy1))
+        local_hole = remaining[iy0:iy1, ix0:ix1].astype(np.uint8) * 255
+        if context.size != (side, side):
+            pad = ((iy0 - top, top + side - iy1), (ix0 - left, left + side - ix1))
+            context = Image.fromarray(np.pad(np.asarray(context), (*pad, (0, 0)), mode="edge"))
+            local_hole = np.pad(local_hole, pad, mode="edge")
+        small_image = context.resize((512, 512), resample.BILINEAR)
+        # Preserve even a one-pixel ink stroke when downsampling. One extra
+        # model pixel shields the boundary from interpolation with the ink.
+        source_mask = Image.fromarray(local_hole)
+        small_mask = source_mask.resize((512, 512), resample.BOX if side > 512 else resample.NEAREST)
+        small_mask = small_mask.filter(ImageFilter.MaxFilter(3))
         image_array = np.asarray(small_image, dtype=np.float32)
-        keep_array = 1.0 - (np.asarray(small_mask, dtype=np.float32)>=128).astype(np.float32)
+        keep_array = (np.asarray(small_mask) == 0).astype(np.float32)
         device = next(model.parameters()).device
         x = torch.from_numpy(image_array.transpose(2,0,1).copy()).to(device)[None]/127.5-1.0
         keep = torch.from_numpy(keep_array.copy())[None,None].to(device)
-        z = torch.randn((1, model.z_dim), device=device)
         label = torch.zeros((1, model.c_dim), device=device)
-        with torch.no_grad():
-            generated = model(x, keep, z, label, truncation_psi=1, noise_mode='const')
+        # MAT also uses dropout internally at evaluation time. Seed that as
+        # well as the style vector, without changing the caller's RNG state.
+        cuda = device.type == "cuda"
+        with torch.inference_mode(), torch.random.fork_rng(devices=[device] if cuda else []):
+            torch.default_generator.manual_seed(240)
+            if cuda:
+                torch.cuda.default_generators[device.index].manual_seed(240)
+            z = torch.randn((1, model.z_dim), device=device)
+            generated = model(x, keep, z, label, truncation_psi=0.5, noise_mode='const')
             generated = ((generated[0].permute(1,2,0)*127.5+127.5).round().clamp(0,255)
                          .to(torch.uint8).cpu().numpy())
         patch = Image.fromarray(generated, 'RGB').resize((side,side), resample.LANCZOS)
         # Paste only masked pixels inside this tile's non-overlapping core. This
         # guarantees untouched image pixels are identical to the input.
         sx0, sy0, sx1, sy1 = x0-left, y0-top, x1-left, y1-top
-        core_mask = ((remove[y0:y1,x0:x1]) &
-                     (labels[y0:y1,x0:x1] == component)).astype(np.uint8)*255
-        out.paste(patch.crop((sx0,sy0,sx1,sy1)), (x0,y0), Image.fromarray(core_mask,'L'))
+        out.paste(patch.crop((sx0,sy0,sx1,sy1)), (x0,y0), core_mask)
+        remaining[y0:y1, x0:x1][core] = False
         del generated, x, keep, z, label
         if on_progress:
             on_progress(index, len(cores))
