@@ -1850,11 +1850,9 @@
     asCanvases.set(picture, canvas);
     return canvas;
   };
-  // A canvas larger than the graphics card's largest texture (16384 pixels, 8192 on some
-  // cards: a webtoon strip) is drawn by the processor. A small canvas the card holds, drawn on
-  // it, is read back from the card every time: some 40 ms a dab on a slow laptop. Drawn often
-  // on such a canvas, a picture is copied once into one the processor holds, as its pixels: a
-  // canvas drawn into it would still be read back from the card.
+  // A page taller than the graphics card's largest texture is drawn by the processor.
+  // Drawing a GPU-backed brush tip on it can force a readback at every dab. Brush tips
+  // and working patches for these pages are drawn in software from the outset (see canvasLike).
   let gpuSide = 0;
   const offCard = (canvas) => {
     if (!gpuSide) {
@@ -1869,11 +1867,6 @@
       if (!gpuSide) gpuSide = 8192;
     }
     return Math.max(canvas.width, canvas.height) > gpuSide;
-  };
-  const offCardCopy = (picture) => {
-    const canvas = newCanvas(picture.width, picture.height);
-    canvas.getContext("2d", { willReadFrequently: true }).putImageData(picture.getContext("2d").getImageData(0, 0, picture.width, picture.height), 0, 0);
-    return canvas;
   };
   const colorCss = (color) => {
     if (!color) return "#000";
@@ -1927,12 +1920,12 @@
   // A soft brush can't be a line: it's stamped along the way, every tenth of its size, and the
   // stamps build up as in Photoshop. The spacing carries over from one segment to the next.
   const softStrokes = new WeakMap();
-  const softStroke = (ctx, op, points) => {
+  const softStroke = (ctx, op, points, target) => {
     let state = softStrokes.get(op);
     if (!state) {
       const radius = op.size / 2;
       const side = Math.ceil(op.size) + 2;
-      const dab = newCanvas(side, side);
+      const dab = canvasLike(target, side, side);
       const c = dab.getContext("2d");
       const fade = c.createRadialGradient(side / 2, side / 2, radius * (op.hardness / 100), side / 2, side / 2, radius);
       for (let i = 0; i <= 8; i++) fade.addColorStop(i / 8, `rgba(0,0,0,${(Math.cos((i / 8) * Math.PI) + 1) / 2})`);
@@ -1943,7 +1936,7 @@
         c.fillStyle = colorCss(op.color);
         c.fillRect(0, 0, side, side);
       }
-      state = { dab: offCard(ctx.canvas) ? offCardCopy(dab) : dab, side, spacing: Math.max(1, op.size / 10), rest: 0 };
+      state = { dab, side, spacing: Math.max(1, op.size / 10), rest: 0 };
       softStrokes.set(op, state);
     }
     const stamp = (x, y) => ctx.drawImage(state.dab, x - state.side / 2, y - state.side / 2);
@@ -1961,8 +1954,8 @@
     }
     state.rest = length - (at - state.spacing);
   };
-  const paintStroke = (ctx, op, points) => {
-    if (op.hardness < 100) softStroke(ctx, op, points);
+  const paintStroke = (ctx, op, points, target = ctx.canvas) => {
+    if (op.hardness < 100) softStroke(ctx, op, points, target);
     else {
       traceStroke(ctx, op, points);
       ctx.stroke();
@@ -2100,47 +2093,108 @@
 
   // What part of a layer a piece of stroke can touch, in whole pixels
   const strokeBox = (points, size) => {
-    const xs = points.map((p) => p[0]);
-    const ys = points.map((p) => p[1]);
-    const left = Math.floor(Math.min(...xs) - size);
-    const top = Math.floor(Math.min(...ys) - size);
-    return { left, top, width: Math.ceil(Math.max(...xs) + size - left + 2), height: Math.ceil(Math.max(...ys) + size - top + 2) };
+    const bounds = boundsOfPoints(points);
+    const reach = size / 2 + 2;
+    return rectFrom(Math.floor(bounds.left - reach), Math.floor(bounds.top - reach), Math.ceil(bounds.right + reach), Math.ceil(bounds.bottom + reach));
+  };
+  // A live stroke reuses a small surface on the same backing as its destination. Only the
+  // requested rectangle is cleared and copied back, even when a previous segment was larger.
+  const strokePatch = (target, box, work) => {
+    const { width, height } = box;
+    let patch = work && work.patch;
+    if (!patch || patch.width < width || patch.height < height) {
+      patch = work ? canvasLike(target, Math.ceil(width / 32) * 32, Math.ceil(height / 32) * 32) : canvasLike(target, width, height);
+      if (work) work.patch = patch;
+    }
+    const ctx = patch.getContext("2d");
+    ctx.clearRect(0, 0, width, height);
+    return ctx;
+  };
+  // With source-in or destination-in, pixels outside the picture count as transparent.
+  // An entirely out-of-bounds drawImage source rectangle would be ignored by the browser.
+  const intersectPicture = (ctx, picture, box) => {
+    const { left, top, width, height } = box;
+    const sx = left - picture.x;
+    const sy = top - picture.y;
+    if (sx >= picture.canvas.width || sy >= picture.canvas.height || sx + width <= 0 || sy + height <= 0) ctx.clearRect(left, top, width, height);
+    else ctx.drawImage(picture.canvas, sx, sy, width, height, left, top, width, height);
   };
   // A Clone Stamp stroke over `box`: where it passed, filled with the source, pixel for pixel
-  const clonedPixels = (op, box, drawCoverage) => {
-    const shape = newCanvas(box.width, box.height);
-    const c = shape.getContext("2d");
+  const clonedPixels = (target, op, box, drawCoverage, work) => {
+    const c = strokePatch(target, box, work);
+    c.save();
     c.translate(-box.left, -box.top);
     drawCoverage(c);
     if (op.clip) {
       c.globalCompositeOperation = "destination-in";
-      if (op.clip.canvas) c.drawImage(op.clip.canvas, op.clip.x, op.clip.y);
+      if (op.clip.canvas) intersectPicture(c, op.clip, box);
       else c.fillRect(op.clip.x, op.clip.y, op.clip.width, op.clip.height);
     }
     c.globalCompositeOperation = "source-in";
-    c.drawImage(op.source.canvas, op.source.x, op.source.y);
-    return shape;
+    intersectPicture(c, op.source, box);
+    c.restore();
+    return c.canvas;
   };
-  // A stroke lays its source on the layer once. Segment by segment, each one over the last, a
-  // half-transparent source would turn opaque: every segment starts again from the layer as it
-  // was, with all the stroke so far.
+  const STROKE_TILE = 128;
+  const MAX_UNDO_TILES = 128; // Up to 8 MiB each for the before and after pixels.
+  // Capture a tile before the first segment touches it. The stamp also accumulates coverage.
+  const captureStrokeTiles = (entry, live, box, x0, y0, cloning = false) => {
+    if (live.tiles === null) return;
+    const cache = live.tiles || (live.tiles = new Map());
+    const tiles = cloning ? [] : null;
+    const cols = Math.ceil(entry.canvas.width / STROKE_TILE);
+    const firstCol = Math.max(0, Math.floor((box.left - x0) / STROKE_TILE));
+    const firstRow = Math.max(0, Math.floor((box.top - y0) / STROKE_TILE));
+    const right = Math.min(box.right - x0, entry.canvas.width);
+    const bottom = Math.min(box.bottom - y0, entry.canvas.height);
+    for (let row = firstRow; row * STROKE_TILE < bottom; row++) {
+      for (let col = firstCol; col * STROKE_TILE < right; col++) {
+        const key = row * cols + col;
+        let tile = cache.get(key);
+        if (!tile) {
+          if (!cloning && cache.size >= MAX_UNDO_TILES) {
+            live.tiles = null;
+            return;
+          }
+          const sx = col * STROKE_TILE;
+          const sy = row * STROKE_TILE;
+          const w = Math.min(STROKE_TILE, entry.canvas.width - sx);
+          const h = Math.min(STROKE_TILE, entry.canvas.height - sy);
+          const base = canvasLike(entry.canvas, w, h);
+          base.getContext("2d").drawImage(entry.canvas, sx, sy, w, h, 0, 0, w, h);
+          tile = { x: x0 + sx, y: y0 + sy, base };
+          if (cloning) tile.coverage = canvasLike(entry.canvas, w, h).getContext("2d");
+          cache.set(key, tile);
+        }
+        if (cloning) tiles.push(tile);
+      }
+    }
+    return tiles;
+  };
+  // Apply cumulative coverage to the original pixels. A crossing in the same stroke must
+  // not lay a semitransparent source on top of itself.
   const cloneSegment = (entry, live, points) => {
     const { op } = live;
-    if (!live.base) {
-      live.base = newCanvas(entry.canvas.width, entry.canvas.height);
-      live.base.getContext("2d").drawImage(entry.canvas, 0, 0);
-      live.coverage = newCanvas(entry.canvas.width, entry.canvas.height);
-      const c = live.coverage.getContext("2d");
-      c.translate(-entry.cx0, -entry.cy0);
-      c.strokeStyle = "#000";
-    }
-    paintStroke(live.coverage.getContext("2d"), op, points);
     const box = strokeBox(points, op.size);
-    const pixels = clonedPixels(op, box, (c) => c.drawImage(live.coverage, entry.cx0, entry.cy0));
-    entry.ctx.clearRect(box.left, box.top, box.width, box.height);
-    entry.ctx.drawImage(live.base, box.left - entry.cx0, box.top - entry.cy0, box.width, box.height, box.left, box.top, box.width, box.height);
+    const { left, top, width, height } = box;
+    const tiles = captureStrokeTiles(entry, live, box, entry.cx0, entry.cy0, true);
+    const pixels = clonedPixels(entry.canvas, op, box, (c) => {
+      for (const { coverage, x, y } of tiles) c.drawImage(coverage.canvas, x, y);
+      // Draw once across tile boundaries so soft-dab spacing follows the pointer continuously.
+      paintStroke(c, op, points, entry.canvas);
+      for (const { base, coverage, x, y } of tiles) {
+        const dx = Math.max(left, x);
+        const dy = Math.max(top, y);
+        const w = Math.min(box.right, x + base.width) - dx;
+        const h = Math.min(box.bottom, y + base.height) - dy;
+        coverage.clearRect(dx - x, dy - y, w, h);
+        coverage.drawImage(c.canvas, dx - left, dy - top, w, h, dx - x, dy - y, w, h);
+        entry.ctx.clearRect(dx, dy, w, h);
+        entry.ctx.drawImage(base, dx - x, dy - y, w, h, dx, dy, w, h);
+      }
+    }, live);
     entry.ctx.globalCompositeOperation = op.atop ? "source-atop" : "source-over";
-    entry.ctx.drawImage(pixels, box.left, box.top);
+    entry.ctx.drawImage(pixels, 0, 0, width, height, left, top, width, height);
     entry.ctx.globalCompositeOperation = "source-over";
   };
 
@@ -2174,9 +2228,9 @@
       ctx.drawImage(gradientShape(op, op.canvas), op.x, op.y);
     } else if (op.t === "stroke" && op.source) {
       const box = strokeBox(op.points, op.size);
-      const pixels = clonedPixels(op, box, (c) => {
+      const pixels = clonedPixels(ctx.canvas, op, box, (c) => {
         c.strokeStyle = "#000";
-        op.points.forEach((point, index) => paintStroke(c, op, index ? [op.points[index - 1], point] : [point]));
+        op.points.forEach((point, index) => paintStroke(c, op, index ? [op.points[index - 1], point] : [point], ctx.canvas));
       });
       ctx.drawImage(pixels, box.left, box.top);
     } else if (op.t === "stroke" && !points) {
@@ -2302,6 +2356,12 @@
     for (const [id, entry] of rasterCache) {
       if (entry.docId === doc.id) forgetRaster(id, entry);
     }
+    for (const [id, entry] of maskCache) {
+      if (entry.docId === doc.id) maskCache.delete(id);
+    }
+    for (const [key, record] of strokeBackups) {
+      if (record.docId === doc.id) dropStrokeBackup(key, record);
+    }
     doc.sampleCache = null;
     doc.sampleKey = null;
   };
@@ -2339,10 +2399,76 @@
     return canvas;
   };
 
+  // Recent strokes can be undone in place. Only pixel tiles are held here: the history
+  // remains authoritative and an evicted stroke can always be replayed from its operation.
+  const STROKE_HISTORY_BUDGET = 32 * 1024 * 1024;
+  const strokeBackups = new Map();
+  let strokeBackupBytes = 0;
+  const dropStrokeBackup = (key, record) => {
+    strokeBackupBytes -= record.bytes;
+    strokeBackups.delete(key);
+  };
+  const paintId = (paint) => paint.length ? identity(paint) : 0;
+  const rememberStrokePixels = (entry, live, previous, next) => {
+    if (entry !== live.entry || !live.tiles?.size || live.tiles.size > MAX_UNDO_TILES) return;
+    const tiles = [];
+    let bytes = 0;
+    let area = null;
+    for (const tile of live.tiles.values()) {
+      const x = tile.x - (entry.cx0 ?? entry.x0);
+      const y = tile.y - (entry.cy0 ?? entry.y0);
+      const { width, height } = tile.base;
+      const after = canvasLike(entry.canvas, width, height);
+      after.getContext("2d").drawImage(entry.canvas, x, y, width, height, 0, 0, width, height);
+      tiles.push({ x, y, before: tile.base, after });
+      bytes += width * height * 8;
+      area = unionOf(area, { left: x, top: y, right: x + width, bottom: y + height });
+    }
+    const record = { entry: identity(entry), docId: entry.docId, from: paintId(previous), to: paintId(next), tiles, area, bytes };
+    strokeBackups.set(identity(live.op), record);
+    strokeBackupBytes += bytes;
+    for (const [key, item] of strokeBackups) {
+      if (strokeBackupBytes <= STROKE_HISTORY_BUDGET && strokeBackups.size <= MAX_HISTORY) break;
+      dropStrokeBackup(key, item);
+    }
+  };
+  const restoreStrokePixels = (entry, paint) => {
+    const count = entry.paint.length;
+    if (paint.length === count || !strokeBackups.size) return;
+    const undo = paint.length < count;
+    const ops = undo ? entry.paint : paint;
+    const steps = [];
+    let state = paintId(entry.paint);
+    // Validate the entire path before changing pixels, including branches and replaced caches.
+    for (let i = count; i !== paint.length; i += undo ? -1 : 1) {
+      const record = strokeBackups.get(identity(ops[undo ? i - 1 : i]));
+      if (!record || record.entry !== identity(entry) || state !== (undo ? record.to : record.from)) return;
+      steps.push(record);
+      state = undo ? record.from : record.to;
+    }
+    if (state !== paintId(paint)) return;
+    const ctx = entry.ctx;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    let area = null;
+    for (const step of steps) {
+      for (const tile of step.tiles) {
+        const picture = undo ? tile.before : tile.after;
+        ctx.clearRect(tile.x, tile.y, picture.width, picture.height);
+        ctx.drawImage(picture, tile.x, tile.y);
+      }
+      area = unionOf(area, step.area);
+    }
+    ctx.restore();
+    entry.paint = paint;
+    touched(entry.canvas, entry.version, entry.version + 1, area);
+    entry.version++;
+  };
+
   // A picture of the layer every so many strokes, the last two: undoing replays a few of them
   const MARK_EVERY = 16;
   const markRaster = (entry, ops) => {
-    if (entry.marks.some((item) => item.count === ops.length)) return;
+    if (entry.marks.some((item) => item.count === ops.length && item.ops.every((op, i) => op === ops[i]))) return;
     const canvas = newCanvas(entry.canvas.width, entry.canvas.height);
     canvas.getContext("2d").drawImage(entry.canvas, 0, 0);
     entry.marks.push({ canvas, ops, count: ops.length, bitmap: entry.bitmap, cx0: entry.cx0, cy0: entry.cy0 });
@@ -2362,26 +2488,32 @@
     const left = layer.left || 0;
     const top = layer.top || 0;
     let entry = rasterCache.get(layer.id);
-    const covers = entry && entry.cx0 <= Math.min(0, -dx) && entry.cy0 <= Math.min(0, -dy) && entry.cx1 >= Math.max(doc.width, doc.width - dx) && entry.cy1 >= Math.max(doc.height, doc.height - dy);
-    const usable = entry && covers && entry.bitmap === layer.bitmap && entry.paint.length <= paint.length && entry.paint.every((op, i) => op === paint[i]);
+    // Canvas Size can change the working grid's origin. Replaying soft dabs on that grid
+    // and keeping it after Undo can round their antialiased edges differently.
+    const covers = entry && entry.pageWidth === doc.width && entry.pageHeight === doc.height && entry.cx0 <= Math.min(0, -dx) && entry.cy0 <= Math.min(0, -dy) && entry.cx1 >= Math.max(doc.width, doc.width - dx) && entry.cy1 >= Math.max(doc.height, doc.height - dy);
+    const sameBase = covers && entry.docId === doc.id && entry.bitmap === layer.bitmap && entry.left === left && entry.top === top;
+    if (sameBase && entry.paint !== paint) restoreStrokePixels(entry, paint);
+    const usable = sameBase && (entry.paint === paint || (entry.paint.length <= paint.length && entry.paint.every((op, i) => op === paint[i])));
     if (!usable) {
       const w = layer.bitmap ? layer.bitmap.width : 0;
       const h = layer.bitmap ? layer.bitmap.height : 0;
-      const cx0 = Math.min(0, -dx, layer.bitmap ? left : 0);
-      const cy0 = Math.min(0, -dy, layer.bitmap ? top : 0);
-      const cx1 = Math.max(doc.width, doc.width - dx, left + w);
-      const cy1 = Math.max(doc.height, doc.height - dy, top + h);
+      // Keep working pixels on the layer's grid. A fractional move is sampled when the layer
+      // is placed on the page. Restoring a stamp tile on a fractional grid resamples it again.
+      const cx0 = Math.floor(Math.min(0, -dx, layer.bitmap ? left : 0));
+      const cy0 = Math.floor(Math.min(0, -dy, layer.bitmap ? top : 0));
+      const cx1 = Math.ceil(Math.max(doc.width, doc.width - dx, left + w));
+      const cy1 = Math.ceil(Math.max(doc.height, doc.height - dy, top + h));
       const canvas = newCanvas(cx1 - cx0, cy1 - cy0);
       const ctx = canvas.getContext("2d");
       // Undo starts from the nearest picture saved along the way, not from the first stroke
-      const mark = entry && entry.marks.filter((item) => item.bitmap === layer.bitmap && item.count <= paint.length && item.cx0 === cx0 && item.cy0 === cy0 && item.canvas.width === canvas.width && item.canvas.height === canvas.height && item.ops.every((op, i) => op === paint[i])).pop();
+      const marks = entry && entry.docId === doc.id && entry.left === left && entry.top === top ? entry.marks.filter((item) => item.bitmap === layer.bitmap && item.count <= paint.length && item.cx0 === cx0 && item.cy0 === cy0 && item.canvas.width === canvas.width && item.canvas.height === canvas.height && item.ops.every((op, i) => op === paint[i])) : [];
+      const mark = marks[marks.length - 1];
       if (mark) ctx.drawImage(mark.canvas, 0, 0);
       ctx.translate(-cx0, -cy0);
       if (layer.bitmap && !mark) ctx.drawImage(asCanvas(layer.bitmap), left, top);
       const previous = rasterCache.get(layer.id);
       if (previous) forgetRaster(layer.id, previous);
-      const marks = entry ? entry.marks.filter((item) => item.bitmap === layer.bitmap && item.count <= paint.length && item.ops.every((op, i) => op === paint[i])) : [];
-      entry = { canvas, ctx, cx0, cy0, cx1, cy1, bitmap: layer.bitmap, paint: mark ? paint.slice(0, mark.count) : NONE, version: 0, docId: doc.id, marks, bytes: canvas.width * canvas.height * 4 * (1 + marks.length) };
+      entry = { canvas, ctx, cx0, cy0, cx1, cy1, left, top, bitmap: layer.bitmap, paint: mark ? paint.slice(0, mark.count) : NONE, version: 0, docId: doc.id, pageWidth: doc.width, pageHeight: doc.height, marks, bytes: canvas.width * canvas.height * 4 * (1 + marks.length) };
       rasterCache.set(layer.id, entry);
       rasterBytes += entry.bytes;
       keepRasterInBudget();
@@ -5155,26 +5287,30 @@
 
   // A stroke or a fill on a mask, held as alpha: where it passes, the alpha goes towards the
   // grey it paints, as far as the brush covers. Nothing is ever just erased from a mask.
-  const maskDrawOp = (ctx, op, points) => {
+  const maskDrawOp = (ctx, op, points, work) => {
     let shape = null;
+    let box = null;
     let x = 0;
     let y = 0;
     if (op.t === "stroke") {
       if (!points) {
-        op.points.forEach((point, index) => maskDrawOp(ctx, op, index ? [op.points[index - 1], point] : [point]));
+        const scratch = {};
+        op.points.forEach((point, index) => maskDrawOp(ctx, op, index ? [op.points[index - 1], point] : [point], scratch));
         return;
       }
-      const box = strokeBox(points, op.size);
-      shape = newCanvas(box.width, box.height);
-      const c = shape.getContext("2d");
+      box = strokeBox(points, op.size);
+      const c = strokePatch(ctx.canvas, box, work);
+      shape = c.canvas;
+      c.save();
       c.translate(-box.left, -box.top);
       c.strokeStyle = "#000";
-      paintStroke(c, op, points);
+      paintStroke(c, op, points, ctx.canvas);
       if (op.clip) {
         c.globalCompositeOperation = "destination-in";
-        if (op.clip.canvas) c.drawImage(op.clip.canvas, op.clip.x, op.clip.y);
+        if (op.clip.canvas) intersectPicture(c, op.clip, box);
         else c.fillRect(op.clip.x, op.clip.y, op.clip.width, op.clip.height);
       }
+      c.restore();
       x = box.left;
       y = box.top;
     } else if (op.t === "gradient") {
@@ -5214,13 +5350,15 @@
       ctx.restore();
       return;
     } else return;
+    const width = box ? box.width : shape.width;
+    const height = box ? box.height : shape.height;
     ctx.save();
     ctx.globalCompositeOperation = "destination-out";
-    ctx.drawImage(shape, x, y);
+    ctx.drawImage(shape, 0, 0, width, height, x, y, width, height);
     if (op.gray > 0) {
       ctx.globalCompositeOperation = "lighter";
       ctx.globalAlpha = op.gray / 255;
-      ctx.drawImage(shape, x, y);
+      ctx.drawImage(shape, 0, 0, width, height, x, y, width, height);
     }
     ctx.restore();
   };
@@ -5245,8 +5383,10 @@
     const y0 = Math.floor(Math.min(-oy, base ? 0 : Infinity));
     const x1 = Math.ceil(Math.max(doc.width - ox, base ? base.width : -Infinity));
     const y1 = Math.ceil(Math.max(doc.height - oy, base ? base.height : -Infinity));
-    const covers = entry && entry.x0 <= x0 && entry.y0 <= y0 && entry.x1 >= x1 && entry.y1 >= y1;
-    const usable = covers && entry.docId === doc.id && entry.base === base && entry.defaultColor === Boolean(mask.defaultColor) && entry.paint.length <= paint.length && entry.paint.every((op, i) => op === paint[i]);
+    const covers = entry && entry.pageWidth === doc.width && entry.pageHeight === doc.height && entry.x0 <= x0 && entry.y0 <= y0 && entry.x1 >= x1 && entry.y1 >= y1;
+    const sameBase = covers && entry.docId === doc.id && entry.base === base && entry.defaultColor === Boolean(mask.defaultColor);
+    if (sameBase && entry.paint !== paint) restoreStrokePixels(entry, paint);
+    const usable = sameBase && (entry.paint === paint || (entry.paint.length <= paint.length && entry.paint.every((op, i) => op === paint[i])));
     if (!usable) {
       const canvas = newCanvas(x1 - x0, y1 - y0);
       const ctx = canvas.getContext("2d");
@@ -5256,7 +5396,7 @@
         ctx.clearRect(0, 0, base.width, base.height);
         ctx.drawImage(maskAlpha(mask), 0, 0);
       }
-      entry = { canvas, ctx, x0, y0, x1, y1, base, defaultColor: Boolean(mask.defaultColor), paint: NONE, version: 0, docId: doc.id };
+      entry = { canvas, ctx, x0, y0, x1, y1, base, defaultColor: Boolean(mask.defaultColor), paint: NONE, version: 0, docId: doc.id, pageWidth: doc.width, pageHeight: doc.height };
       maskCache.set(holder.id, entry);
       if (maskCache.size > 24) maskCache.delete(maskCache.keys().next().value);
     }
@@ -5458,17 +5598,7 @@
     const top = area ? area.top : 0;
     const w = area ? area.right - area.left : width;
     const h = area ? area.bottom - area.top : height;
-    const alpha = area ? canvasLike(ctx.canvas, w, h) : newCanvas(width, height);
-    const a = alpha.getContext("2d");
-    if (picture.outside > 0) {
-      a.globalAlpha = picture.outside;
-      a.fillRect(0, 0, w, h);
-      a.globalAlpha = 1;
-    }
-    if (picture.canvas) {
-      a.clearRect(picture.x - x - left, picture.y - y - top, picture.canvas.width, picture.canvas.height);
-      a.drawImage(picture.canvas, picture.x - x - left, picture.y - y - top);
-    }
+    const alpha = maskOverPage(picture, x + left, y + top, w, h, ctx.canvas);
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     if (area) {
@@ -5518,7 +5648,7 @@
     const mask = maskOn(layer) ? maskPicture(layer, doc) : null;
     if (kept && kept.fixed === fixed) {
       let area = mask && mask.canvas ? touchedSince(mask.canvas, kept.maskVersion, mask.version || 0) : { left: 0, top: 0, right: 0, bottom: 0 };
-      if (area) area = { left: area.left + mask.x, top: area.top + mask.y, right: area.right + mask.x, bottom: area.bottom + mask.y };
+      if (area && mask) area = { left: area.left + mask.x, top: area.top + mask.y, right: area.right + mask.x, bottom: area.bottom + mask.y };
       items.forEach((item) => {
         const since = area && touchedSince(item.canvas, kept.version, version);
         area = since && unionOf(area, { left: since.left + item.x, top: since.top + item.y, right: since.right + item.x, bottom: since.bottom + item.y });
@@ -5563,8 +5693,8 @@
   };
 
   // A mask's alpha over a part of the page, as a canvas of the part's size
-  const maskOverPage = (picture, left, top, width, height) => {
-    const canvas = newCanvas(width, height);
+  const maskOverPage = (picture, left, top, width, height, target) => {
+    const canvas = target ? canvasLike(target, width, height) : newCanvas(width, height);
     const c = canvas.getContext("2d");
     if (picture.outside > 0) {
       c.globalAlpha = picture.outside;
@@ -5573,7 +5703,7 @@
     }
     if (picture.canvas) {
       c.clearRect(picture.x - left, picture.y - top, picture.canvas.width, picture.canvas.height);
-      c.drawImage(picture.canvas, picture.x - left, picture.y - top);
+      c.drawImage(picture.canvas, left - picture.x, top - picture.y, width, height, 0, 0, width, height);
     }
     return canvas;
   };
@@ -6261,13 +6391,12 @@
     const height = area.bottom - area.top;
     if (width <= 0 || height <= 0) return;
     const red = (picture) => {
-      const alpha = maskOverPage(picture, area.left, area.top, width, height);
-      const tint = newCanvas(width, height);
+      if (!picture.canvas && picture.outside === 1) return;
+      const tint = maskOverPage(picture, area.left, area.top, width, height, ctx.canvas);
       const t = tint.getContext("2d");
+      t.globalCompositeOperation = "source-out";
       t.fillStyle = MASK_RED;
       t.fillRect(0, 0, width, height);
-      t.globalCompositeOperation = "destination-out";
-      t.drawImage(alpha, 0, 0);
       ctx.globalAlpha = 0.5;
       ctx.globalCompositeOperation = "source-over";
       ctx.drawImage(tint, area.left, area.top);
@@ -6377,12 +6506,13 @@
       target.globalAlpha = alpha;
       target.globalCompositeOperation = blend;
       if (!turning) {
-        if (rect && Number.isInteger(x) && Number.isInteger(y)) {
-          const left = Math.max(x, rect.left);
-          const top = Math.max(y, rect.top);
-          const width = Math.min(x + visual.canvas.width, rect.right) - left;
-          const height = Math.min(y + visual.canvas.height, rect.bottom) - top;
-          if (width > 0 && height > 0) target.drawImage(visual.canvas, left - x, top - y, width, height, left, top, width, height);
+        if (rect) {
+          // Round outwards on the source grid so subpixel placement samples both neighbours.
+          const sx = Math.max(0, Math.floor(rect.left - x));
+          const sy = Math.max(0, Math.floor(rect.top - y));
+          const width = Math.min(visual.canvas.width, Math.ceil(rect.right - x)) - sx;
+          const height = Math.min(visual.canvas.height, Math.ceil(rect.bottom - y)) - sy;
+          if (width > 0 && height > 0) target.drawImage(visual.canvas, sx, sy, width, height, x + sx, y + sy, width, height);
         } else target.drawImage(visual.canvas, x, y);
         return;
       }
@@ -8680,8 +8810,9 @@
       last.state = doc.state;
       last.time = Date.now();
     } else pushHistory(doc, name, coalesce);
+    const area = rect ? rect() : undefined;
     emit("history");
-    emit("render", rect ? rect() : undefined);
+    emit("render", area);
   };
   // The part of the page a layer's picture covers
   const visualBounds = (layer, doc) => {
@@ -8699,6 +8830,9 @@
   const selectedTextLayers = (doc = app.doc) => (doc ? doc.state.layers.filter((layer) => layer.kind === "text" && doc.state.activeIds.includes(layer.id)) : []);
 
   const replaceLayer = (doc, layer, changes) => doc.state.layers.map((item) => (item.id === layer.id ? Object.assign({}, item, changes) : item));
+  // A local repaint is valid only between the exact two states for which it was recorded.
+  // Restored histories, amended layers and grouped steps can always take the full repaint path.
+  const strokeRegions = new WeakMap();
   // The part of the page a finished stroke changed: where it passed, as each step of it was
   // drawn (a layer's effects too: see settleEffects). All the page when more can change: its
   // stroke, a folder's style around it.
@@ -8706,7 +8840,30 @@
     const box = live.box;
     if (!box || holder.kind === "group" || rasterStrokeOf(holder)) return undefined;
     if (holder.kind !== "quick" && nearestStyledOf(holder, new Map(doc.state.layers.map((item) => [item.id, item])), doc.state.layers)) return undefined;
-    return () => box;
+    const before = identity(doc.state);
+    const local = holder.kind === "quick" || (holder.kind === "raster" && !effectsOn(holder) && !holder.mask?.userMaskFeather &&
+      !holder.clipping && !Array.from(clippingOf(doc.state.layers).baseOf.values()).includes(holder));
+    return () => {
+      if (local) strokeRegions.set(doc.state, { before, box });
+      return box;
+    };
+  };
+
+  const historyRepaint = (doc, index) => {
+    if (doc.state !== doc.history[doc.historyIndex].state || doc.liveStroke || doc.live || doc.liveTransform || doc.preview || doc.extra || doc.orderPreview || doc.blendPreview) return;
+    let rect = null;
+    for (let i = Math.min(index, doc.historyIndex) + 1; i <= Math.max(index, doc.historyIndex); i++) {
+      const a = doc.history[i - 1];
+      const b = doc.history[i];
+      if (a.size?.width !== b.size?.width || a.size?.height !== b.size?.height || a.size?.resolution !== b.size?.resolution) return;
+      if (doc.maskView && a.state.activeIds !== b.state.activeIds) return;
+      if (a.state.layers === b.state.layers && a.state.quickMask === b.state.quickMask && a.state.surfaces === b.state.surfaces) continue;
+      const change = strokeRegions.get(b.state);
+      if (!change || change.before !== identity(a.state)) return;
+      rect = unionOf(rect, change.box);
+    }
+    // Selection and path changes repaint the overlay without recompositing the page.
+    return rect || { left: 0, top: 0, right: 0, bottom: 0 };
   };
 
   // How long after the last letter typed the panel is told of the text (see ops.setText)
@@ -9301,13 +9458,9 @@
   };
   // A stroke only needs what is under it: a whole page for each one would fill the memory
   const cropCloneSource = (op) => {
-    const reach = op.size / 2 + 2;
-    const xs = op.points.map((p) => p[0]);
-    const ys = op.points.map((p) => p[1]);
-    const left = Math.floor(Math.min(...xs) - reach);
-    const top = Math.floor(Math.min(...ys) - reach);
-    const canvas = newCanvas(Math.ceil(Math.max(...xs) + reach) - left, Math.ceil(Math.max(...ys) + reach) - top);
-    canvas.getContext("2d").drawImage(op.source.canvas, op.source.x - left, op.source.y - top);
+    const { left, top, width, height } = strokeBox(op.points, op.size);
+    const canvas = canvasLike(op.source.canvas, width, height);
+    canvas.getContext("2d").drawImage(op.source.canvas, left - op.source.x, top - op.source.y, width, height, 0, 0, width, height);
     op.source = { canvas, x: left, y: top };
   };
 
@@ -12540,7 +12693,7 @@
         if (fields.erase) op.erase = true;
         if (doc.state.selection) op.clip = clipOf(doc.state.selection, ox, oy);
         doc.liveStroke = { layerId, holderId: holder.id, target: fields.target, op, dx: ox, dy: oy };
-        maskEntry(holder, doc);
+        doc.liveStroke.entry = maskEntry(holder, doc);
         return true;
       }
       const layer = doc && doc.state.layers.find((item) => item.id === layerId && item.kind === "raster");
@@ -12569,7 +12722,7 @@
       }
       if (selection) op.clip = clipOf(selection, dx, dy);
       doc.liveStroke = { layerId, op, dx, dy };
-      rasterEntry(layer, doc);
+      doc.liveStroke.entry = rasterEntry(layer, doc);
       // Painted, a layer shows its canvas over all the page, not only where its picture was:
       // the parts of the page drawn again during the stroke find it there
       visualBoxes.delete(layer);
@@ -12602,14 +12755,18 @@
         const holder = maskHolder(doc, live.target, live.layerId);
         if (!holder) return;
         const entry = maskEntry(holder, doc);
-        maskDrawOp(entry.ctx, live.op, segment);
+        captureStrokeTiles(entry, live, area, entry.x0, entry.y0);
+        maskDrawOp(entry.ctx, live.op, segment, live);
         entry.version++;
         touched(entry.canvas, entry.version - 1, entry.version, onCanvas(entry, entry.x0, entry.y0));
       } else {
         const layer = doc.state.layers.find((item) => item.id === live.layerId);
         const entry = rasterEntry(layer, doc);
         if (live.op.source) cloneSegment(entry, live, segment);
-        else drawOp(entry.ctx, live.op, segment);
+        else {
+          captureStrokeTiles(entry, live, area, entry.cx0, entry.cy0);
+          drawOp(entry.ctx, live.op, segment);
+        }
         entry.version++;
         touched(entry.canvas, entry.version - 1, entry.version, onCanvas(entry, entry.cx0, entry.cy0));
       }
@@ -12638,7 +12795,10 @@
         }
         const paint = (holder.mask.paint || NONE).concat([live.op]);
         const entry = maskCache.get(holder.id);
-        if (entry) entry.paint = paint;
+        if (entry === live.entry) {
+          rememberStrokePixels(entry, live, holder.mask.paint || NONE, paint);
+          entry.paint = paint;
+        } else if (entry) maskCache.delete(holder.id);
         const mask = Object.assign({}, holder.mask, { paint });
         const name = live.target === "quick" ? "Quick Mask" : live.op.erase ? "Eraser" : "Brush";
         if (live.target === "quick") commitState(doc, name, { quickMask: mask }, undefined, strokeEnd(doc, holder, live));
@@ -12650,10 +12810,11 @@
       if (live.op.source) cropCloneSource(live.op);
       const paint = (layer.paint || NONE).concat([live.op]);
       const entry = rasterCache.get(layer.id);
-      if (entry) {
+      if (entry === live.entry) {
+        rememberStrokePixels(entry, live, layer.paint || NONE, paint);
         entry.paint = paint;
         if (paint.length % MARK_EVERY === 0) markRaster(entry, paint);
-      }
+      } else if (entry) forgetRaster(layer.id, entry);
       if (effectsOn(layer) && !rasterStrokeOf(layer)) settleEffects(doc, layer.id);
       commitState(doc, live.op.source ? "Clone Stamp" : live.op.erase ? "Eraser" : "Brush", { layers: replaceLayer(doc, layer, { paint }) }, undefined, strokeEnd(doc, layer, live));
     },
@@ -14207,6 +14368,7 @@
     },
     undo() {
       const doc = app.doc;
+      if (doc?.liveStroke) ops.endStroke();
       if (!doc || doc.historyIndex <= 0) return false;
       ops.jump(doc.historyIndex - 1);
       emit("undo");
@@ -14214,6 +14376,7 @@
     },
     redo() {
       const doc = app.doc;
+      if (doc?.liveStroke) ops.endStroke();
       if (!doc || doc.historyIndex >= doc.history.length - 1) return false;
       ops.jump(doc.historyIndex + 1);
       emit("redo");
@@ -14249,15 +14412,25 @@
     },
     jump(index) {
       const doc = app.doc;
+      if (!doc || !Number.isInteger(index) || index < 0 || index >= doc.history.length) return;
+      if (doc.liveStroke) {
+        const target = doc.history[index];
+        ops.endStroke();
+        index = doc.history.indexOf(target);
+        if (index < 0) return;
+      }
       const before = sizeOf(doc);
+      const selection = doc.state.selection;
+      const rect = historyRepaint(doc, index);
       const { size } = doc.history[index];
       doc.historyIndex = index;
       doc.state = doc.history[index].state;
       if (size) Object.assign(doc, size);
+      const resized = doc.width !== before.width || doc.height !== before.height || doc.resolution !== before.resolution;
       emit("history");
-      emit("selection", doc.state.selection);
-      emit("render");
-      if (doc.width !== before.width || doc.height !== before.height || doc.resolution !== before.resolution) sizeChanged(doc, before);
+      if (!resized && selection !== doc.state.selection) emit("selection", doc.state.selection);
+      emit("render", rect);
+      if (resized) sizeChanged(doc, before);
       firePanelEvent(EVENT_HISTORY);
     },
     /* ---- documents ---- */
@@ -14443,6 +14616,7 @@
       emit("history");
     },
     closeAll() {
+      app.docs.forEach(forgetDocPixels);
       app.docs = [];
       app.doc = null;
     },

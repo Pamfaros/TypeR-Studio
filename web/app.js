@@ -10410,16 +10410,13 @@
     layersKey = "";
     renderLayers();
   };
-  // One per layer: a layer's past versions, kept by the history, don't keep a thumbnail each
-  const thumbs = new Map();
+  // A history state owns its small thumbnail. Returning to it can reuse the thumbnail without
+  // reading the full raster; discarded layer versions are free to be collected.
+  const thumbs = new WeakMap();
   const thumbOf = (layer, doc) => {
     const pixels = thumbPixels();
-    const kept = thumbs.get(layer.id);
-    if (kept && kept.layer === layer && kept.pixels === pixels) return kept.canvas;
-    if (thumbs.size > 400) {
-      const alive = new Set(app.docs.flatMap((item) => item.state.layers.map((each) => each.id)));
-      thumbs.forEach((item, id) => { if (!alive.has(id)) thumbs.delete(id); });
-    }
+    const kept = thumbs.get(layer);
+    if (kept && kept.pixels === pixels && kept.width === doc.width && kept.height === doc.height) return kept.canvas;
     const visual = PS.visualOf(layer, doc);
     const canvas = document.createElement("canvas");
     const scale = pixels / Math.max(doc.width, doc.height);
@@ -10432,11 +10429,18 @@
       ctx.imageSmoothingQuality = "high";
       ctx.drawImage(visual.canvas, visual.x * scale, visual.y * scale, visual.canvas.width * scale, visual.canvas.height * scale);
     }
-    thumbs.set(layer.id, { layer, pixels, canvas });
+    thumbs.set(layer, { pixels, width: doc.width, height: doc.height, canvas });
     return canvas;
   };
 
   let layersKey = "";
+  let shownLayers = null;
+  let layerRowsAt = -1;
+  const clearLayerRows = () => {
+    // A thumbnail can outlive its row when a history state still owns it.
+    for (const canvas of ui.layers.querySelectorAll("canvas")) canvas.remove();
+    ui.layers.replaceChildren();
+  };
   // A mask's thumbnail being dragged to another layer: { id, part }
   let maskDrag = null;
   // A click on the name of the layer already chosen, the mouse still: the name to type, once
@@ -10457,7 +10461,10 @@
   const maskThumbs = new WeakMap();
   const maskThumbOf = (layer, doc, part) => {
     let kept = maskThumbs.get(layer);
-    if (!kept) maskThumbs.set(layer, (kept = {}));
+    if (!kept || kept.width !== doc.width || kept.height !== doc.height) {
+      kept = { width: doc.width, height: doc.height };
+      maskThumbs.set(layer, kept);
+    }
     const pixels = thumbPixels();
     const name = `${part}:${pixels}`;
     if (kept[name]) return kept[name];
@@ -10695,8 +10702,9 @@
       footButtons.fx.classList.toggle("is-refused", Boolean(why));
     }
     if (!doc) {
-      ui.layers.textContent = "";
+      clearLayerRows();
       layersKey = "";
+      shownLayers = null;
       shownActive = "";
       return;
     }
@@ -10711,16 +10719,18 @@
       const shownName = ui.layers.querySelector(`#layer-row-${typed.id} .layer__name`);
       if (shownName && !shownName.firstElementChild && shownName.textContent !== typed.name) shownName.textContent = typed.name;
     }
-    const key = JSON.stringify([doc.id, doc.state.activeIds, doc.historyIndex, doc.state.layers.map((layer) => [layer.id, layer.visible, typed === layer ? "" : layer.name, layer.locked, layer.open, (layer.paint || []).length, Boolean(layer.clipping), layer.color || "", layer.locks || 0, PS.fillOf(layer), layer.link || 0, hasFx(layer) ? [layer.stroke || 0, layer.kind === "text" ? layer.effects || 0 : 0, fxOpen.has(layer.id)] : 0]), Fonts.generation, target ? [target.id, target.part] : null, doc.maskView ? doc.maskView.mode : null, thumbPixels(), layerFind.open, layerFind.words, Array.from(layerFind.kinds)]);
-    if (key === layersKey) return;
+    const key = JSON.stringify([doc.id, doc.state.activeIds, doc.state.layers.map((layer) => [layer.id, layer.visible, typed === layer ? "" : layer.name, layer.locked, layer.open, (layer.paint || []).length, Boolean(layer.clipping), layer.color || "", layer.locks || 0, PS.fillOf(layer), layer.link || 0, hasFx(layer) ? [layer.stroke || 0, layer.kind === "text" ? layer.effects || 0 : 0, fxOpen.has(layer.id)] : 0]), Fonts.generation, target ? [target.id, target.part] : null, doc.maskView ? doc.maskView.mode : null, thumbPixels(), layerFind.open, layerFind.words, Array.from(layerFind.kinds)]);
+    if (key === layersKey && (shownLayers === doc.state.layers || layerRowsAt === doc.historyIndex)) return;
     layersKey = key;
+    shownLayers = doc.state.layers;
+    layerRowsAt = doc.historyIndex;
     const byId = new Map(doc.state.layers.map((layer) => [layer.id, layer]));
     const clipping = ops.clipping(doc);
     const bases = new Set(Array.from(clipping.baseOf.values()).map((base) => base.id));
     const single = doc.state.activeIds.length === 1 ? doc.state.activeIds[0] : null;
     const filtered = finding();
     const scroll = ui.layers.scrollTop;
-    ui.layers.textContent = "";
+    clearLayerRows();
     doc.state.layers.slice().reverse().forEach((layer) => {
       if (filtered ? !foundLayer(layer) : hiddenByFolder(layer, byId)) return;
       const depth = filtered ? 0 : depthOf(layer, byId);
@@ -11461,6 +11471,7 @@
   /* -------------------------------- history ------------------------------- */
 
   let historyKey = "";
+  let shownHistoryIndex = -1;
   const renderHistory = () => {
     const doc = app.doc;
     if (!doc) {
@@ -11468,19 +11479,27 @@
       historyKey = "";
       return;
     }
-    const key = doc.id + ":" + doc.historyIndex + ":" + doc.history.length + ":" + doc.history[0].id;
-    if (key === historyKey) return;
-    historyKey = key;
-    ui.history.textContent = "";
-    doc.history.forEach((entry, index) => {
-      const row = document.createElement("li");
-      row.textContent = T(entry.name);
-      if (index === doc.historyIndex) row.className = "is-on";
-      else if (index > doc.historyIndex) row.className = "is-after";
-      row.addEventListener("click", () => ops.jump(index));
-      ui.history.appendChild(row);
-    });
-    const on = ui.history.querySelector(".is-on");
+    const key = doc.id + ":" + doc.history.map(entry => entry.id + ":" + entry.name).join("|");
+    const rowClass = index => index === doc.historyIndex ? "is-on" : index > doc.historyIndex ? "is-after" : "";
+    if (key !== historyKey) {
+      historyKey = key;
+      const rows = document.createDocumentFragment();
+      doc.history.forEach((entry, index) => {
+        const row = document.createElement("li");
+        row.textContent = T(entry.name);
+        row.className = rowClass(index);
+        row.addEventListener("click", () => ops.jump(index));
+        rows.appendChild(row);
+      });
+      ui.history.replaceChildren(rows);
+    } else {
+      if (shownHistoryIndex === doc.historyIndex) return;
+      for (let i = Math.min(shownHistoryIndex, doc.historyIndex); i <= Math.max(shownHistoryIndex, doc.historyIndex); i++) {
+        ui.history.children[i].className = rowClass(i);
+      }
+    }
+    shownHistoryIndex = doc.historyIndex;
+    const on = ui.history.children[shownHistoryIndex];
     if (on) on.scrollIntoView({ block: "nearest" });
   };
 
@@ -18804,7 +18823,7 @@
       { label: "Replace Missing Fonts…", enabled: () => missingFonts().length > 0, action: replaceMissingFonts },
     ]],
     ["Edit", [
-      { label: "Undo", keys: "Cmd+Z", enabled: () => hasDoc() && app.doc.historyIndex > 0, action: () => ops.undo() },
+      { label: "Undo", keys: "Cmd+Z", enabled: () => hasDoc() && (app.doc.historyIndex > 0 || Boolean(app.doc.liveStroke)), action: () => ops.undo() },
       { label: "Redo", keys: "Shift+Cmd+Z", enabled: () => hasDoc() && app.doc.historyIndex < app.doc.history.length - 1, action: () => ops.redo() },
       null,
       { label: "Cut", keys: "Cmd+X", enabled: canCut, browserWhenOff: true, action: cutSelection },
@@ -20824,7 +20843,7 @@
     // Part of a page during a drag or a stroke: nothing else can have changed, so nothing
     // else needs looking at, sixty times a second
     if (type === "render" && detail) {
-      schedule(true, detail);
+      schedule(detail.right > detail.left && detail.bottom > detail.top, detail);
       return;
     }
     if (type === "render") schedule(true);

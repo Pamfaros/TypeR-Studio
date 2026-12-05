@@ -1383,6 +1383,8 @@
 
   PS.on((type, detail) => {
     if (!Shell.touch) return;
+    // While the pen is down only pixels changed. History refreshes the bars on release.
+    if (type === "render" && detail && app.doc?.liveStroke) return;
     if (type === "render" || type === "view") renderZoom();
     if (type === "options" && current === "tools") RENDER.tools();
     if (type === "render" || type === "history" || type === "document" || type === "selection" || type === "saved") {
